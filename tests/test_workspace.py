@@ -7,7 +7,6 @@ import json
 import os
 import stat
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -17,8 +16,6 @@ import local_gemini_mcp.workspace as workspace_module
 from local_gemini_mcp.audit import AuditLogger, sanitize_args
 from local_gemini_mcp.server import build_mcp_server
 from local_gemini_mcp.workspace import WorkspaceTools
-
-from conftest import TEST_DOMAIN, TEST_TEAM_DOMAIN, TEST_AUD, TEST_EMAIL
 
 
 def _run_git(cwd: Path, *args: str) -> None:

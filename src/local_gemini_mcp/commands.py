@@ -9,8 +9,8 @@ import signal
 import subprocess
 import threading
 from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -383,12 +383,14 @@ def _rm_target_is_dangerous(target: str, *, cwd: Path, workspace_root: Path) -> 
     if "`" in text or "$(" in text:
         return True
     text = text.replace("${HOME}", "~").replace("$HOME", "~")
-    if text == "~" or text.startswith("~/"):
-        try:
-            text = os.path.expanduser(text)
-        except Exception:
+    if text.startswith("~"):
+        expanded = os.path.expanduser(text)
+        # Unknown ~user names cannot be resolved here; refuse conservatively
+        # rather than letting the shell expand them outside the workspace.
+        if expanded.startswith("~"):
             return True
-    if "$" in text or "`" in text:
+        text = expanded
+    if "$" in text or "`" in text or "{" in text or "}" in text:
         return True
     glob_positions = [i for i, ch in enumerate(text) if ch in "*?["]
     has_glob = bool(glob_positions)

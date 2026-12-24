@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -102,6 +101,8 @@ def test_run_command_blocks_catastrophic_commands(make_settings, workspace_root,
         "rm -rf /*",
         "rm -fr / --no-preserve-root",
         "rm -r -f ~",
+        "rm -rf ~/",
+        "rm -rf ~root",
         "rm -rf $HOME",
         "rm -rf ..",
         "rm -rf .",
@@ -124,8 +125,8 @@ def test_run_command_blocks_catastrophic_commands(make_settings, workspace_root,
         "diskutil eraseDisk APFS Empty /dev/disk2",
         "cat .env",
         "cat sub/.env.local",
-        f"echo hacked > .env",
-        f"cat certs/server.pem",
+        "echo hacked > .env",
+        "cat certs/server.pem",
         "xargs sudo ls",
         "echo hi > /dev/disk0",
         "ls\nsudo id",
@@ -204,7 +205,7 @@ def test_run_command_allowlist_prefixes_and_no_shell(make_settings, workspace_ro
     for command in [
         "echo hi; ls",
         f"echo hi; touch {flagged}",
-        f"echo hi && rm -rf /",
+        "echo hi && rm -rf /",
         "echo hi | cat",
         "echo hi > out.txt",
         "echo $(whoami)",
