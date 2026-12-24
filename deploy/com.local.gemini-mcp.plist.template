@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  deploy/com.local.gemini-mcp.plist.template
+  ============================================================================
+  launchd user agent TEMPLATE for running local-gemini-mcp in the background.
+
+  This file is only a template: nothing here auto-installs or auto-loads it.
+  Render it, lint it, test it, then bootstrap it manually.
+
+  Render (from the project root):
+
+    PROJECT_DIR="$PWD"
+    UV_BIN="$(command -v uv)"                 # e.g. /opt/homebrew/bin/uv
+    LOG_DIR="$HOME/Library/Logs/local-gemini-mcp"
+    # launchd gives agents a minimal PATH. List every directory that holds
+    # node/npx/uv explicitly:
+    #   /opt/homebrew/bin  Apple Silicon Homebrew (node, npx, uv)
+    #   /usr/local/bin     Intel Homebrew and the official Node.js installer
+    #   nvm / fnm / volta  installed elsewhere; add that directory too
+    # Find yours with: command -v npx   and: command -v uv
+    PATH_VALUE="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    mkdir -p "$LOG_DIR" "$HOME/Library/LaunchAgents"
+    sed \
+      -e "s|__PROJECT_DIR__|${PROJECT_DIR}|g" \
+      -e "s|__UV_BIN__|${UV_BIN}|g" \
+      -e "s|__PATH__|${PATH_VALUE}|g" \
+      -e "s|__LOG_DIR__|${LOG_DIR}|g" \
+      deploy/com.local.gemini-mcp.plist.template \
+      > "$HOME/Library/LaunchAgents/com.local.gemini-mcp.plist"
+
+    plutil -lint "$HOME/Library/LaunchAgents/com.local.gemini-mcp.plist"
+    launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.local.gemini-mcp.plist"
+
+  Manage / inspect:
+
+    launchctl print gui/$(id -u)/com.local.gemini-mcp
+    launchctl kickstart -k gui/$(id -u)/com.local.gemini-mcp   # restart
+    launchctl bootout gui/$(id -u)/com.local.gemini-mcp        # stop + unload
+    tail -f "$LOG_DIR/dev.out.log" "$LOG_DIR/dev.err.log"
+
+  Before loading under launchd:
+
+    1. Test scripts/dev.sh manually in a terminal first. Confirm it loads
+       .env, starts the server and tunnel, prints the banner, and serves
+       Gemini. Fix any .env problems interactively before involving launchd.
+    2. Log in to Wrangler interactively once: `npx wrangler login`.
+       Wrangler's login flow needs a browser and terminal, and launchd cannot
+       drive it. The session is written to your home directory, so this agent
+       (same user) reuses it on later background starts.
+    3. The first `npx wrangler tunnel run` may ask to download cloudflared.
+       Answer that prompt during the manual run, or install cloudflared
+       yourself (or point CLOUDFLARED_PATH at it in EnvironmentVariables) so
+       the background run never waits for input. launchd has no interactive
+       terminal, and scripts/dev.sh exits if the tunnel runner dies.
+    4. Stop any manually started scripts/dev.sh before loading the agent;
+       two copies would fight over the same LOCAL_PORT and tunnel.
+    5. Bootstrap from a logged-in desktop session (gui/$(id -u)); a headless
+       SSH session may not have a GUI domain to bootstrap into.
+
+  How it runs:
+
+    - Launchd runs: /bin/bash __PROJECT_DIR__/scripts/dev.sh
+      WorkingDirectory is __PROJECT_DIR__. dev.sh loads .env, verifies or
+      creates the named tunnel, starts `uv run local-gemini-mcp`, waits for
+      /healthz, starts `npx wrangler tunnel run <TUNNEL_NAME>`, supervises
+      both children, and tears both down on SIGTERM / SIGINT or if either
+      child exits. KeepAlive then restarts it after a short launchd throttle.
+    - EnvironmentVariables passes PATH (__PATH__), UV_BIN (__UV_BIN__) and
+      PYTHONUNBUFFERED. dev.sh uses UV_BIN if set, otherwise uv from PATH.
+      Wrangler is still invoked as npx with its auto-install yes flag, so the
+      directory containing npx must be on PATH. If npx is missing, dev.sh
+      exits immediately with a clear message in dev.err.log.
+    - stdout (banner plus lines prefixed [mcp] and [tunnel]) goes to
+      __LOG_DIR__/dev.out.log; dev.sh status, warnings and errors go to
+      __LOG_DIR__/dev.err.log. The log directory must exist before bootstrap.
+    - Because KeepAlive is always on, a bad .env or expired Wrangler login
+      appears as repeating errors every ~10s in dev.err.log. Fix the cause,
+      then run kickstart or bootout + bootstrap.
+
+  Placeholders and caveats:
+
+    - Placeholders: __PROJECT_DIR__, __UV_BIN__, __PATH__, __LOG_DIR__.
+      The sed delimiter is "|"; avoid "|" and "&" in the substituted values.
+    - scripts/dev.sh --insecure-local-dev runs only the local Python server
+      with JWT verification disabled and does NOT start the tunnel. It is for
+      short foreground smoke tests only; never configure launchd or any
+      background agent to run in insecure mode.
+    - If your Cloudflare user belongs to multiple accounts, set
+      CLOUDFLARE_ACCOUNT_ID in .env (or in EnvironmentVariables) so Wrangler
+      selects the right account without prompting in the background.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.local.gemini-mcp</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>__PROJECT_DIR__/scripts/dev.sh</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>__PROJECT_DIR__</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>__PATH__</string>
+		<key>UV_BIN</key>
+		<string>__UV_BIN__</string>
+		<key>PYTHONUNBUFFERED</key>
+		<string>1</string>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<key>KeepAlive</key>
+	<true/>
+
+	<key>ProcessType</key>
+	<string>Background</string>
+
+	<key>StandardOutPath</key>
+	<string>__LOG_DIR__/dev.out.log</string>
+
+	<key>StandardErrorPath</key>
+	<string>__LOG_DIR__/dev.err.log</string>
+</dict>
+</plist>

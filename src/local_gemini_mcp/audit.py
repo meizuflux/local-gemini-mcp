@@ -14,15 +14,15 @@ from typing import Any, Mapping
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
 BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 SECRET_ASSIGN_RE = re.compile(
-    r"(?i)((?:token|secret|password|passwd|api[_-]?key|authorization|client[_-]?secret)\s*[=:]\s*)([^\s'\";&|]+)"
+    r"(?i)((?:[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|authorization|client[_-]?secret)[A-Za-z0-9_]*)\s*[=:]\s*)([^\s'\";&|]+)"
 )
 SECRET_FLAG_RE = re.compile(
     r"(?i)(--?(?:token|secret|password|passwd|api[_-]?key|authorization)\s+)(\S+)"
 )
-URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@")
+URL_CREDENTIAL_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 
 SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(token|secret|password|passwd|authorization|cookie|jwt|assertion|api[_-]?key|credential)"
+    r"(?i)(token|secret|password|passwd|authorization|cookie|jwt|assertion|api[_-]?key|access[_-]?key|credential)"
 )
 CONTENT_KEYS = frozenset({"content", "old_text", "new_text"})
 MAX_ARG_TEXT = 300

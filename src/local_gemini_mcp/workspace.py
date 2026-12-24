@@ -17,7 +17,7 @@ from typing import Iterable, Iterator, Sequence
 from mcp.server.mcpserver.exceptions import ToolError
 from pathspec import PathSpec
 
-from .commands import CommandPolicy, CommandResult, capture_argv, tool_error
+from .commands import CommandPolicy, CommandResult, capture_argv
 from .config import Settings
 from .security import SecurityError, WorkspacePolicy, truncate_output
 
@@ -42,7 +42,7 @@ def _load_ignore_rules(directory: Path, active: list[tuple[Path, PathSpec]]) -> 
         if not gitignore.is_file():
             return active
         lines = gitignore.read_text(encoding="utf-8", errors="replace").splitlines()
-        spec = PathSpec.from_lines("gitwildmatch", lines)
+        spec = PathSpec.from_lines("gitignore", lines)
         if spec.patterns:
             return [*active, (directory, spec)]
     except (OSError, ValueError):
@@ -231,7 +231,15 @@ class WorkspaceTools:
         rg = shutil.which("rg")
         if not rg:
             return None
-        argv = [rg, "--files", "--color=never", "--no-messages", "--max-depth", str(max_depth)]
+        argv = [
+            rg,
+            "--files",
+            "--color=never",
+            "--no-messages",
+            "--no-require-git",
+            "--max-depth",
+            str(max_depth),
+        ]
         if include_hidden:
             argv.append("--hidden")
         argv.append(".")
@@ -337,8 +345,8 @@ class WorkspaceTools:
         if b"\x00" in head:
             raise ToolError(f"Binary file not supported: {rel!r}")
 
-        effective_end = start + MAX_READ_LINES - 1
-        requested_cap = end > effective_end
+        effective_end = min(end, start + MAX_READ_LINES - 1)
+        requested_cap = end > start + MAX_READ_LINES - 1
         selected: list[tuple[int, str]] = []
         total = 0
         try:
@@ -357,7 +365,7 @@ class WorkspaceTools:
             return f"{rel}: {total} lines total; start_line {start} is beyond end of file."
         shown_end = min(effective_end, total)
         header = f"{rel}: {total} lines total (showing {start}-{shown_end})"
-        if requested_cap and end > effective_end and effective_end < total:
+        if requested_cap and effective_end < end and effective_end < total:
             header = (
                 f"{rel}: {total} lines total (showing {start}-{shown_end}; "
                 f"range capped at {MAX_READ_LINES} lines per call)"
@@ -425,6 +433,7 @@ class WorkspaceTools:
             "--no-heading",
             "--color=never",
             "--no-messages",
+            "--no-require-git",
             "--with-filename",
             "--max-columns",
             str(MAX_SEARCH_LINE_CHARS),
@@ -475,7 +484,7 @@ class WorkspaceTools:
                 if len(results) > max_results:
                     limited = True
                     break
-            if matched_early := (limited and proc.poll() is None):
+            if limited and proc.poll() is None:
                 proc.terminate()
             try:
                 rc = proc.wait(timeout=5)
@@ -487,7 +496,6 @@ class WorkspaceTools:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2)
-        _ = matched_early
         if limited:
             results = results[:max_results]
             return results, True

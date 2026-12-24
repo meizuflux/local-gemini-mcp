@@ -70,6 +70,12 @@ _PRIVILEGED_COMMANDS = frozenset({"sudo", "doas", "su"})
 _WRAPPER_COMMANDS = frozenset({"command", "builtin", "exec", "nohup", "time", "env"})
 _SYSTEM_POWER_COMMANDS = frozenset({"shutdown", "reboot", "halt", "poweroff"})
 _FILESYSTEM_DESTROY_COMMANDS = frozenset({"wipefs", "fdisk", "sfdisk", "gdisk", "parted", "mke2fs"})
+_SHELL_COMMANDS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+_XARGS_SHORT_WITH_ARG = frozenset({"a", "d", "E", "I", "L", "n", "P", "s"})
+_XARGS_LONG_WITH_ARG = frozenset(
+    {"--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars"}
+)
+_MAX_NESTING_DEPTH = 4
 
 
 @dataclass(frozen=True)
@@ -126,6 +132,105 @@ def clean_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     }
     env.update({"GIT_PAGER": "cat", "PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"})
     return env
+
+
+def _extract_command_substitutions(command: str) -> list[str]:
+    """Return command strings executed via backticks or $(...) (outside single quotes)."""
+    found: list[str] = []
+    i = 0
+    n = len(command)
+    quote: str | None = None
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+
+        # Backtick command substitution (active both unquoted and inside double quotes).
+        if ch == "`":
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                if command[j] == "\\" and j + 1 < n and command[j + 1] in ("`", "\\", "$"):
+                    buf.append(command[j + 1])
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    break
+                buf.append(command[j])
+                j += 1
+            if j < n and "".join(buf).strip():
+                found.append("".join(buf))
+            i = j + 1
+            continue
+
+        # $(...) command substitution with balanced parentheses.
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            j = i + 2
+            depth = 1
+            buf = []
+            inner_quote: str | None = None
+            while j < n and depth > 0:
+                c = command[j]
+                if inner_quote == "'":
+                    if c == "'":
+                        inner_quote = None
+                    buf.append(c)
+                    j += 1
+                    continue
+                if c == "\\":
+                    buf.append(c)
+                    if j + 1 < n:
+                        buf.append(command[j + 1])
+                        j += 2
+                    else:
+                        j += 1
+                    continue
+                if inner_quote == '"':
+                    if c == '"':
+                        inner_quote = None
+                    elif c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    buf.append(c)
+                    j += 1
+                    continue
+                if c in ("'", '"'):
+                    inner_quote = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                buf.append(c)
+                j += 1
+            if "".join(buf).strip():
+                found.append("".join(buf))
+            i = j
+            continue
+        i += 1
+    return found
 
 
 def _replace_unquoted_newlines(command: str) -> str:
@@ -380,6 +485,60 @@ def _check_segment(
     return None
 
 
+def _shell_dash_c_script(args: Sequence[str]) -> str | None:
+    """Return the script passed via `sh -c`/`bash -lc` style flags, if any."""
+    for index, token in enumerate(args[1:], start=1):
+        if token == "--":
+            return None
+        if token.startswith("-") and not token.startswith("--") and len(token) > 1:
+            if "c" in token[1:] and index + 1 < len(args):
+                return args[index + 1]
+    return None
+
+
+def _xargs_command_tokens(args: Sequence[str]) -> list[str]:
+    """Extract the command portion from an xargs invocation (best effort)."""
+    i = 1
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            return list(args[i + 1 :])
+        if token.startswith("--"):
+            if "=" in token:
+                i += 1
+            elif token in _XARGS_LONG_WITH_ARG:
+                i += 2
+            else:
+                i += 1
+            continue
+        if token.startswith("-") and token != "-":
+            if len(token) == 2 and token[1] in _XARGS_SHORT_WITH_ARG:
+                i += 2
+            else:
+                # Attached option argument (e.g. -n1, -I{}) or flag cluster.
+                i += 1
+            continue
+        return list(args[i:])
+    return []
+
+
+def _find_exec_commands(args: Sequence[str]) -> list[list[str]]:
+    """Collect command token lists following -exec/-execdir/-ok/-okdir in find."""
+    commands: list[list[str]] = []
+    i = 1
+    while i < len(args):
+        if args[i] in {"-exec", "-execdir", "-ok", "-okdir"}:
+            i += 1
+            collected: list[str] = []
+            while i < len(args) and args[i] not in {"+", ";"}:
+                collected.append(args[i])
+                i += 1
+            if collected:
+                commands.append(collected)
+        i += 1
+    return commands
+
+
 def check_command_safety(
     command: str,
     *,
@@ -388,8 +547,11 @@ def check_command_safety(
     policy: WorkspacePolicy,
     allowed_prefixes: Sequence[Sequence[str]] = (),
     strict_allowlist: bool = False,
+    _depth: int = 0,
 ) -> list[str]:
     """Validate a command and return shell tokens; raises ToolError on refusal."""
+    if _depth > _MAX_NESTING_DEPTH:
+        raise command_blocked("command nesting is too deep to validate safely.")
     if not isinstance(command, str) or not command.strip():
         raise tool_error("command must be a non-empty string.", exit_code=2)
     if "\x00" in command:
@@ -410,6 +572,19 @@ def check_command_safety(
         raise command_blocked("recursive find deletion from '/' is not allowed.")
     if _CHMOD_ROOT_RE.search(command):
         raise command_blocked("recursive chmod/chown on '/' is not allowed.")
+
+    # Inspect nested commands in substitutions and shell/eval/xargs/find -exec
+    # so wrappers cannot hide catastrophic commands from the guard.
+    for substitution in _extract_command_substitutions(command):
+        check_command_safety(
+            substitution,
+            cwd=cwd,
+            workspace_root=workspace_root,
+            policy=policy,
+            allowed_prefixes=allowed_prefixes,
+            strict_allowlist=strict_allowlist,
+            _depth=_depth + 1,
+        )
 
     if strict_allowlist:
         syntax_reason = _disallowed_shell_syntax(command)
@@ -455,6 +630,32 @@ def check_command_safety(
         )
         if reason:
             raise command_blocked(reason + ".")
+
+        nested_commands: list[str] = []
+        if base in _SHELL_COMMANDS:
+            script = _shell_dash_c_script(args)
+            if script:
+                nested_commands.append(script)
+        elif base == "eval" and len(args) > 1:
+            nested_commands.append(" ".join(args[1:]))
+        elif base == "xargs":
+            inner_tokens = _xargs_command_tokens(args)
+            if inner_tokens:
+                nested_commands.append(shlex.join(inner_tokens))
+        elif base == "find":
+            for inner_tokens in _find_exec_commands(args):
+                nested_commands.append(shlex.join(inner_tokens))
+
+        for nested in nested_commands:
+            check_command_safety(
+                nested,
+                cwd=cwd,
+                workspace_root=workspace_root,
+                policy=policy,
+                allowed_prefixes=allowed_prefixes,
+                strict_allowlist=strict_allowlist,
+                _depth=_depth + 1,
+            )
     return tokens
 
 
@@ -665,4 +866,6 @@ def capture_argv(
         max_chars=max_output_chars,
     )
     text = format_bounded_output(raw, max_output_chars)
+    if raw.timed_out and not text.strip():
+        text = f"(timed out after {timeout}s; process group terminated)"
     return raw.exit_code, text, raw.was_truncated

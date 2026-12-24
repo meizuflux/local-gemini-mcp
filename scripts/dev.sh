@@ -6,16 +6,25 @@
 #   scripts/dev.sh [--insecure-local-dev]
 #
 #   1. Loads .env from the project root and validates the required settings.
-#   2. Ensures the named Cloudflare tunnel exists (npx wrangler tunnel list/create).
-#   3. Starts `uv run local-gemini-mcp` and waits for http://127.0.0.1:$LOCAL_PORT/healthz.
-#   4. Starts `npx wrangler tunnel run <TUNNEL_NAME>` and prints the Gemini URLs.
-#   5. Supervises both children: Ctrl-C, SIGTERM, or either child exiting tears
-#      down both process groups cleanly (no orphaned npx/node/cloudflared/uv/python).
+#   2. In normal mode: ensures the named Cloudflare tunnel exists (npx wrangler
+#      tunnel list/create), starts `uv run local-gemini-mcp`, waits for
+#      http://127.0.0.1:$LOCAL_PORT/healthz, then starts
+#      `npx wrangler tunnel run <TUNNEL_NAME>`.
+#   3. In --insecure-local-dev mode: runs ONLY the local server on 127.0.0.1
+#      with Access JWT verification disabled and does NOT start the tunnel, so
+#      the unauthenticated listener is never exposed publicly.
+#   4. Supervises children: Ctrl-C, SIGTERM, or either child exiting tears
+#      down the remaining children/process groups cleanly (no orphaned
+#      npx/node/cloudflared/uv/python).
 #
 # Requirements:
 #   - uv (or UV_BIN=/abs/path/to/uv), curl, Node.js (npx), bash.
 #   - One-time interactive `npx wrangler login` in your terminal. Wrangler stores
 #     the session in your home directory, so later background/launchd runs reuse it.
+#   - Wrangler may prompt to download cloudflared on first tunnel use. Since this
+#     script runs the tunnel non-interactively (stdin from /dev/null), run
+#     `npx wrangler tunnel run <TUNNEL_NAME>` once interactively first, or install
+#     cloudflared yourself / set CLOUDFLARED_PATH.
 #   - Normal mode requires CF_ACCESS_AUD and CF_TEAM_DOMAIN in .env (written by
 #     scripts/setup_cloudflare.py). Use --insecure-local-dev for local-only testing.
 #
@@ -69,9 +78,10 @@ Usage: ${SCRIPT_NAME} [--insecure-local-dev]
 Runs the local Gemini MCP server together with its Cloudflare tunnel.
 
 Options:
-  --insecure-local-dev  Pass --insecure-local-dev to the MCP server and skip the
-                        CF_ACCESS_AUD / CF_TEAM_DOMAIN checks. Cloudflare Access
-                        JWT verification is DISABLED: local testing only.
+  --insecure-local-dev  Pass --insecure-local-dev to the MCP server, skip the
+                        CF_ACCESS_AUD / CF_TEAM_DOMAIN checks, and DO NOT start
+                        the Cloudflare tunnel. Cloudflare Access JWT
+                        verification is DISABLED: local testing only.
   -h, --help            Show this help and exit.
 
 Settings are read from ${ENV_FILE}:
@@ -187,10 +197,9 @@ on_exit() {
 }
 
 on_signal() {
-  local sig="$1" code="$2"
-  trap - "$sig"
   # Exiting runs the EXIT trap (cleanup) and preserves a signal-style exit code.
-  exit "$code"
+  # $1 is the signal name (documentation only); $2 is the exit code to use.
+  exit "$2"
 }
 
 trap on_exit EXIT
@@ -299,13 +308,17 @@ setup_streams() {
 
   TMP_DIR="$(mktemp -d "${tmp_base}/local-gemini-mcp-dev.XXXXXX")"
   MCP_FIFO="${TMP_DIR}/mcp.fifo"
-  TUNNEL_FIFO="${TMP_DIR}/tunnel.fifo"
-  mkfifo "$MCP_FIFO" "$TUNNEL_FIFO"
-
+  mkfifo "$MCP_FIFO"
   start_prefixer "[mcp]" "$MCP_FIFO" &
   MCP_PREFIX_PID=$!
-  start_prefixer "[tunnel]" "$TUNNEL_FIFO" &
-  TUNNEL_PREFIX_PID=$!
+
+  # No tunnel process (and no tunnel FIFO/prefixer) in insecure local-only mode.
+  if [[ "$INSECURE" != "1" ]]; then
+    TUNNEL_FIFO="${TMP_DIR}/tunnel.fifo"
+    mkfifo "$TUNNEL_FIFO"
+    start_prefixer "[tunnel]" "$TUNNEL_FIFO" &
+    TUNNEL_PREFIX_PID=$!
+  fi
 }
 
 start_mcp() {
@@ -316,7 +329,7 @@ start_mcp() {
 
   info "Starting MCP server: ${MCP_CMD[*]}"
   set -m
-  "${MCP_CMD[@]}" >"$MCP_FIFO" 2>&1 &
+  "${MCP_CMD[@]}" </dev/null >"$MCP_FIFO" 2>&1 &
   MCP_PID=$!
   set +m
 }
@@ -352,7 +365,10 @@ start_tunnel() {
 
   info "Starting Cloudflare tunnel runner: npx --yes wrangler tunnel run ${TUNNEL_NAME}"
   set -m
-  npx --yes wrangler tunnel run "$TUNNEL_NAME" >"$TUNNEL_FIFO" 2>&1 &
+  # stdin from /dev/null: Wrangler must never block on an interactive prompt in
+  # the background (it fails fast instead, and the messages below explain how to
+  # log in / fetch cloudflared interactively first).
+  npx --yes wrangler tunnel run "$TUNNEL_NAME" </dev/null >"$TUNNEL_FIFO" 2>&1 &
   TUNNEL_PID=$!
   set +m
 
@@ -380,23 +396,26 @@ print_banner() {
   printf ' local-gemini-mcp is running\n'
   printf '========================================================================\n'
   printf ' Local health check : http://127.0.0.1:%s/healthz\n' "$LOCAL_PORT"
-  printf ' Public MCP URL     : %s\n' "$public_url"
-  printf '\n'
-  printf ' Gemini Custom Apps:\n'
-  printf '   Server URL                 : %s\n' "$public_url"
-  printf '   Client ID / Client Secret  : leave BLANK (Cloudflare Access handles OAuth)\n'
   if [[ "$INSECURE" == "1" ]]; then
+    printf ' Local MCP URL      : http://127.0.0.1:%s/mcp\n' "$LOCAL_PORT"
     printf '\n'
     printf ' ACCESS: INSECURE LOCAL DEV MODE - Access JWT verification is DISABLED.\n'
-    printf ' Anyone who can reach %s can call this server. Do not leave this\n' "$public_url"
-    printf ' tunnel running longer than local testing requires.\n'
+    printf ' The Cloudflare tunnel was NOT started. This listener is only reachable\n'
+    printf ' on 127.0.0.1; point a local MCP client at the local URL above.\n'
+    printf ' Never expose this mode through a tunnel, proxy, or port forward.\n'
   else
+    printf ' Public MCP URL     : %s\n' "$public_url"
+    printf '\n'
+    printf ' Gemini Custom Apps:\n'
+    printf '   Server URL                 : %s\n' "$public_url"
+    printf '   Client ID / Client Secret  : leave BLANK (Cloudflare Access handles OAuth)\n'
     printf '\n'
     printf ' Cloudflare Access manages OAuth in front of %s.\n' "$public_url"
     printf ' Only ALLOWED_EMAIL=%s can authenticate.\n' "$allowed"
   fi
   printf '\n'
-  printf ' Logs are prefixed with [mcp] and [tunnel]. Press Ctrl-C to stop everything.\n'
+  printf ' Logs are prefixed with [mcp]%s. Press Ctrl-C to stop everything.\n' \
+    "$([[ "$INSECURE" == "1" ]] && printf '' || printf ' and [tunnel]')"
   printf '========================================================================\n'
   printf '\n'
 }
@@ -411,10 +430,10 @@ supervise() {
       rc=$?
       set -e
       (( rc == 0 )) && rc=1
-      err "MCP server exited unexpectedly (exit ${rc}). Stopping the Cloudflare tunnel."
+      err "MCP server exited unexpectedly (exit ${rc})."
       exit "$rc"
     fi
-    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    if [[ -n "$TUNNEL_PID" ]] && ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
       set +e
       wait "$TUNNEL_PID" 2>/dev/null
       rc=$?
@@ -494,6 +513,13 @@ set -a
 source "$ENV_FILE"
 set +a
 
+# Deployment/control-plane credentials must never reach the MCP server process
+# (nor commands it spawns). Wrangler uses its interactive `npx wrangler login`
+# session instead; only scripts/setup_cloudflare.py reads CLOUDFLARE_API_TOKEN.
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL \
+  CLOUDFLARE_API_USER_SERVICE_KEY CF_API_TOKEN \
+  CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET 2>/dev/null || true
+
 # UV_BIN may come from the environment (launchd plist) or .env; default to `uv`.
 UV_BIN="${UV_BIN:-uv}"
 
@@ -547,8 +573,8 @@ if [[ "$INSECURE" == "1" ]]; then
 [dev] **********************************************************************
 [dev] * WARNING: INSECURE LOCAL DEV MODE                                   *
 [dev] * Cloudflare Access JWT verification is DISABLED on the MCP server.  *
-[dev] * Anyone who can reach the tunnel URL can call this server.          *
-[dev] * Use only for local testing; stop the tunnel when you are done.     *
+[dev] * The Cloudflare tunnel will NOT be started; 127.0.0.1 only.         *
+[dev] * Use only for local smoke tests. Never expose this mode publicly.   *
 [dev] **********************************************************************
 
 EOF
@@ -635,10 +661,16 @@ fi
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
-ensure_tunnel
+if [[ "$INSECURE" == "1" ]]; then
+  info "Insecure local-only mode: skipping tunnel creation/runner (127.0.0.1:${LOCAL_PORT} only)."
+else
+  ensure_tunnel
+fi
 setup_streams
 start_mcp
 wait_for_health
-start_tunnel
+if [[ "$INSECURE" != "1" ]]; then
+  start_tunnel
+fi
 print_banner
 supervise

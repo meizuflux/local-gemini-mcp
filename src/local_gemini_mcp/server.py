@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Annotated, Any, Awaitable, Callable
+from typing import Annotated, Any, Callable
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -17,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import __version__
-from .audit import AuditLogger, sanitize_text
+from .audit import AuditLogger
 from .auth import AccessJWTMiddleware, AccessJWTVerifier
 from .commands import CommandResult, tool_error
 from .config import Settings

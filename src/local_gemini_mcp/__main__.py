@@ -81,10 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     auth_mode = "INSECURE (no JWT verification)" if args.insecure_local_dev else "Cloudflare Access RS256 JWT"
+    exposure = (
+        "local-only (tunnel must not be used in insecure mode)"
+        if args.insecure_local_dev
+        else f"public: https://{settings.domain}{MCP_PATH}"
+    )
     print(
         f"local-gemini-mcp listening on http://{bind_host}:{settings.local_port}{MCP_PATH} "
         f"(health: {HEALTH_PATH}) | auth: {auth_mode} | workspace: {settings.workspace_root} | "
-        f"mode: {'read-only' if settings.read_only else 'read/write'} | public: https://{settings.domain}{MCP_PATH}",
+        f"mode: {'read-only' if settings.read_only else 'read/write'} | {exposure}",
         file=sys.stderr,
         flush=True,
     )
