@@ -1,0 +1,644 @@
+#!/usr/bin/env bash
+#
+# scripts/dev.sh - run the local Gemini MCP server together with its Cloudflare tunnel.
+#
+# Usage:
+#   scripts/dev.sh [--insecure-local-dev]
+#
+#   1. Loads .env from the project root and validates the required settings.
+#   2. Ensures the named Cloudflare tunnel exists (npx wrangler tunnel list/create).
+#   3. Starts `uv run local-gemini-mcp` and waits for http://127.0.0.1:$LOCAL_PORT/healthz.
+#   4. Starts `npx wrangler tunnel run <TUNNEL_NAME>` and prints the Gemini URLs.
+#   5. Supervises both children: Ctrl-C, SIGTERM, or either child exiting tears
+#      down both process groups cleanly (no orphaned npx/node/cloudflared/uv/python).
+#
+# Requirements:
+#   - uv (or UV_BIN=/abs/path/to/uv), curl, Node.js (npx), bash.
+#   - One-time interactive `npx wrangler login` in your terminal. Wrangler stores
+#     the session in your home directory, so later background/launchd runs reuse it.
+#   - Normal mode requires CF_ACCESS_AUD and CF_TEAM_DOMAIN in .env (written by
+#     scripts/setup_cloudflare.py). Use --insecure-local-dev for local-only testing.
+#
+# Optional environment overrides:
+#   UV_BIN                uv executable to run (default: uv). The launchd template
+#                         sets this to the absolute path of uv.
+#   INSECURE_LOCAL_DEV=1  Same effect as passing --insecure-local-dev.
+#
+# Compatible with macOS /bin/bash 3.2 (no bash 4+ features).
+
+set -Eeuo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+ENV_FILE="${PROJECT_ROOT}/.env"
+
+# Bounded retries / grace periods.
+HEALTH_MAX_ATTEMPTS=90        # 90 * 0.5s = 45s for the server to become healthy
+HEALTH_INTERVAL_SECS=0.5
+SHUTDOWN_GRACE_TICKS=50       # 50 * 0.1s = 5s per process group before SIGKILL
+SHUTDOWN_GRACE_SLEEP=0.1
+TUNNEL_START_GRACE_SECS=1     # catch immediate Wrangler failures before the banner
+
+# Runtime state shared with the EXIT trap (populated as the script progresses).
+CLEANED_UP=0
+MCP_PID=""
+TUNNEL_PID=""
+MCP_PREFIX_PID=""
+TUNNEL_PREFIX_PID=""
+TMP_DIR=""
+MCP_FIFO=""
+TUNNEL_FIFO=""
+MCP_CMD=()
+INSECURE=0
+UV_BIN="${UV_BIN:-uv}"
+
+SPACE_RE='[[:space:]]'
+
+# ---------------------------------------------------------------------------
+# Logging / usage
+# ---------------------------------------------------------------------------
+info() { printf '[dev] %s\n' "$*" >&2; }
+warn() { printf '[dev] WARN: %s\n' "$*" >&2; }
+err()  { printf '[dev] ERROR: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<EOF
+Usage: ${SCRIPT_NAME} [--insecure-local-dev]
+
+Runs the local Gemini MCP server together with its Cloudflare tunnel.
+
+Options:
+  --insecure-local-dev  Pass --insecure-local-dev to the MCP server and skip the
+                        CF_ACCESS_AUD / CF_TEAM_DOMAIN checks. Cloudflare Access
+                        JWT verification is DISABLED: local testing only.
+  -h, --help            Show this help and exit.
+
+Settings are read from ${ENV_FILE}:
+  Required:                      DOMAIN, TUNNEL_NAME, LOCAL_PORT
+  Required (normal mode):        CF_ACCESS_AUD, CF_TEAM_DOMAIN
+  Shown in the banner:           ALLOWED_EMAIL
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Process-group teardown (idempotent; safe to call from EXIT trap)
+# ---------------------------------------------------------------------------
+group_alive() {
+  [[ -n "${1:-}" ]] && kill -0 -- "-$1" 2>/dev/null
+}
+
+signal_target() {
+  local pgid="$1" sig="$2"
+  # Each child is started under `set -m`, so it is its own process-group leader
+  # (PGID == PID). A negative-PID signal reaches the whole tree: npx -> node ->
+  # wrangler -> cloudflared, or uv -> python.
+  if ! kill -s "$sig" -- "-$pgid" 2>/dev/null; then
+    # Fallback in case job control did not create a separate process group.
+    kill -s "$sig" "$pgid" 2>/dev/null || true
+  fi
+}
+
+stop_group() {
+  local pgid="$1" label="$2" ticks=0
+
+  [[ -n "$pgid" ]] || return 0
+
+  # Keep checking the group even if its leader already exited, so descendants
+  # left behind in the same process group are still cleaned up.
+  if group_alive "$pgid" || kill -0 "$pgid" 2>/dev/null; then
+    info "Stopping ${label} (process group ${pgid})..."
+    signal_target "$pgid" TERM
+    while { group_alive "$pgid" || kill -0 "$pgid" 2>/dev/null; } && (( ticks < SHUTDOWN_GRACE_TICKS )); do
+      sleep "$SHUTDOWN_GRACE_SLEEP"
+      ticks=$((ticks + 1))
+    done
+    if group_alive "$pgid" || kill -0 "$pgid" 2>/dev/null; then
+      warn "${label} did not stop within the grace period; sending SIGKILL."
+      signal_target "$pgid" KILL
+      sleep 0.2
+    fi
+  fi
+
+  # Reap our direct child (returns immediately if bash already has its status).
+  wait "$pgid" 2>/dev/null || true
+  return 0
+}
+
+stop_prefixer() {
+  local pid="$1" ticks=0
+
+  [[ -n "$pid" ]] || return 0
+
+  # Prefixers exit on FIFO EOF once the writers above are gone; give them a
+  # moment, then force them if they are still blocked (e.g. failed startup).
+  while kill -0 "$pid" 2>/dev/null && (( ticks < 10 )); do
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -s TERM "$pid" 2>/dev/null || true
+    sleep 0.1
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -s KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+  return 0
+}
+
+cleanup() {
+  if [[ "$CLEANED_UP" == "1" ]]; then
+    return 0
+  fi
+  CLEANED_UP=1
+
+  # Ignore further signals so a second Ctrl-C cannot leave teardown half-done.
+  trap '' INT TERM HUP
+  trap - EXIT
+
+  # Stop the tunnel first, then the server it forwards to.
+  stop_group "$TUNNEL_PID" "Cloudflare tunnel runner"
+  TUNNEL_PID=""
+  stop_group "$MCP_PID" "MCP server"
+  MCP_PID=""
+
+  stop_prefixer "$TUNNEL_PREFIX_PID"
+  TUNNEL_PREFIX_PID=""
+  stop_prefixer "$MCP_PREFIX_PID"
+  MCP_PREFIX_PID=""
+
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+  TMP_DIR=""
+  return 0
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  trap - INT
+  trap - TERM
+  trap - HUP
+  set +e
+  cleanup
+  exit "$rc"
+}
+
+on_signal() {
+  local sig="$1" code="$2"
+  trap - "$sig"
+  # Exiting runs the EXIT trap (cleanup) and preserves a signal-style exit code.
+  exit "$code"
+}
+
+trap on_exit EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
+
+# ---------------------------------------------------------------------------
+# Wrangler helpers
+# ---------------------------------------------------------------------------
+auth_error_hint() {
+  cat >&2 <<'EOF'
+[dev] Wrangler does not appear to be logged in (or the token/API credentials were rejected).
+[dev] Authenticate once in your terminal, then retry:
+[dev]     npx wrangler login
+[dev] Wrangler stores the session in your home directory, so launchd runs reuse it.
+EOF
+}
+
+output_looks_like_auth_error() {
+  printf '%s' "$1" | grep -Eiq 'not logged in|not authenticated|wrangler login|login required|authentication error|unauthorized|code.{0,3}10000|invalid api token|oauth'
+}
+
+# Return 0 if TUNNEL_NAME appears as an exact tunnel name in `wrangler tunnel list`.
+# Handles both the default table and JSON-ish output without substring matches
+# (e.g. my-app must not match my-app-2 or my-app-test).
+output_lists_tunnel() {
+  local output="$1" want="$2" compact=""
+
+  # JSON: remove whitespace and look for the exact `"name":"<want>"` pair. The
+  # closing quote prevents prefix false positives.
+  compact="$(printf '%s' "$output" | tr -d '[:space:]')"
+  if printf '%s' "$compact" | grep -Fq "\"name\":\"${want}\""; then
+    return 0
+  fi
+
+  # Default table:
+  #   ID                                   Name       Status    Created
+  #   f70ff985-a4ef-4643-bbbc-4a0ed4fc8415 my-app     healthy   2026-01-15T10:30:00Z
+  printf '%s\n' "$output" | awk -v want="$want" '
+    tolower($1) == "id" && tolower($2) == "name" { in_table = 1; next }
+    in_table && NF >= 2 && $2 == want { found = 1 }
+    $1 ~ /^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+$/ && $2 == want { found = 1 }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+ensure_tunnel() {
+  local list_output="" list_rc=0 create_output="" create_rc=0
+
+  info "Checking Cloudflare tunnels (npx --yes wrangler tunnel list; first run may download Wrangler)..."
+  if list_output="$(npx --yes wrangler tunnel list </dev/null 2>&1)"; then
+    list_rc=0
+  else
+    list_rc=$?
+  fi
+
+  if (( list_rc != 0 )); then
+    printf '%s\n' "$list_output" >&2
+    if output_looks_like_auth_error "$list_output"; then
+      auth_error_hint
+    fi
+    err "'npx wrangler tunnel list' failed (exit ${list_rc}). Check your network connection and Cloudflare account, then retry."
+    exit 1
+  fi
+
+  if output_lists_tunnel "$list_output" "$TUNNEL_NAME"; then
+    info "Tunnel '${TUNNEL_NAME}' already exists."
+    return 0
+  fi
+
+  info "Tunnel '${TUNNEL_NAME}' not found; creating it (npx --yes wrangler tunnel create ${TUNNEL_NAME})..."
+  if create_output="$(npx --yes wrangler tunnel create "$TUNNEL_NAME" </dev/null 2>&1)"; then
+    create_rc=0
+  else
+    create_rc=$?
+  fi
+  printf '%s\n' "$create_output"
+
+  if (( create_rc != 0 )); then
+    if output_looks_like_auth_error "$create_output"; then
+      auth_error_hint
+    fi
+    err "'npx wrangler tunnel create ${TUNNEL_NAME}' failed (exit ${create_rc})."
+    exit 1
+  fi
+
+  info "Created tunnel '${TUNNEL_NAME}'."
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Child process helpers
+# ---------------------------------------------------------------------------
+# Reads lines from a FIFO and prefixes them so interleaved logs stay readable.
+start_prefixer() {
+  local prefix="$1" fifo="$2" line=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s %s\n' "$prefix" "$line"
+  done < "$fifo"
+}
+
+setup_streams() {
+  local tmp_base="${TMPDIR:-/tmp}"
+  tmp_base="${tmp_base%/}"
+
+  TMP_DIR="$(mktemp -d "${tmp_base}/local-gemini-mcp-dev.XXXXXX")"
+  MCP_FIFO="${TMP_DIR}/mcp.fifo"
+  TUNNEL_FIFO="${TMP_DIR}/tunnel.fifo"
+  mkfifo "$MCP_FIFO" "$TUNNEL_FIFO"
+
+  start_prefixer "[mcp]" "$MCP_FIFO" &
+  MCP_PREFIX_PID=$!
+  start_prefixer "[tunnel]" "$TUNNEL_FIFO" &
+  TUNNEL_PREFIX_PID=$!
+}
+
+start_mcp() {
+  MCP_CMD=("$UV_BIN" run local-gemini-mcp)
+  if [[ "$INSECURE" == "1" ]]; then
+    MCP_CMD+=(--insecure-local-dev)
+  fi
+
+  info "Starting MCP server: ${MCP_CMD[*]}"
+  set -m
+  "${MCP_CMD[@]}" >"$MCP_FIFO" 2>&1 &
+  MCP_PID=$!
+  set +m
+}
+
+wait_for_health() {
+  local url="http://127.0.0.1:${LOCAL_PORT}/healthz"
+  local attempts="$HEALTH_MAX_ATTEMPTS" i=0 rc=0
+
+  info "Waiting for MCP server health at ${url} ..."
+  while (( i < attempts )); do
+    if ! kill -0 "$MCP_PID" 2>/dev/null; then
+      set +e
+      wait "$MCP_PID" 2>/dev/null
+      rc=$?
+      set -e
+      err "MCP server exited before becoming healthy (exit ${rc}). See the [mcp] output above."
+      exit 1
+    fi
+    if curl -fs --max-time 2 -o /dev/null "$url" 2>/dev/null; then
+      info "MCP server is healthy."
+      return 0
+    fi
+    i=$((i + 1))
+    sleep "$HEALTH_INTERVAL_SECS"
+  done
+
+  err "Timed out waiting for ${url} after ${attempts} attempts. The server may still be starting or may have failed to bind 127.0.0.1:${LOCAL_PORT}."
+  exit 1
+}
+
+start_tunnel() {
+  local rc=0
+
+  info "Starting Cloudflare tunnel runner: npx --yes wrangler tunnel run ${TUNNEL_NAME}"
+  set -m
+  npx --yes wrangler tunnel run "$TUNNEL_NAME" >"$TUNNEL_FIFO" 2>&1 &
+  TUNNEL_PID=$!
+  set +m
+
+  # Give Wrangler a brief moment to fail fast (auth, cloudflared download
+  # prompt/error, etc.) before printing the "running" banner.
+  sleep "$TUNNEL_START_GRACE_SECS"
+  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    set +e
+    wait "$TUNNEL_PID" 2>/dev/null
+    rc=$?
+    set -e
+    err "Cloudflare tunnel runner exited immediately (exit ${rc}). See the [tunnel] output above."
+    printf '[dev] Hint: run "npx wrangler login" once interactively and test scripts/dev.sh in a terminal first;\n[dev] Wrangler may also ask to download cloudflared on first use (or install it / set CLOUDFLARED_PATH).\n' >&2
+    exit 1
+  fi
+  return 0
+}
+
+print_banner() {
+  local public_url="https://${DOMAIN}/mcp"
+  local allowed="${ALLOWED_EMAIL:-<not set in .env>}"
+
+  printf '\n'
+  printf '========================================================================\n'
+  printf ' local-gemini-mcp is running\n'
+  printf '========================================================================\n'
+  printf ' Local health check : http://127.0.0.1:%s/healthz\n' "$LOCAL_PORT"
+  printf ' Public MCP URL     : %s\n' "$public_url"
+  printf '\n'
+  printf ' Gemini Custom Apps:\n'
+  printf '   Server URL                 : %s\n' "$public_url"
+  printf '   Client ID / Client Secret  : leave BLANK (Cloudflare Access handles OAuth)\n'
+  if [[ "$INSECURE" == "1" ]]; then
+    printf '\n'
+    printf ' ACCESS: INSECURE LOCAL DEV MODE - Access JWT verification is DISABLED.\n'
+    printf ' Anyone who can reach %s can call this server. Do not leave this\n' "$public_url"
+    printf ' tunnel running longer than local testing requires.\n'
+  else
+    printf '\n'
+    printf ' Cloudflare Access manages OAuth in front of %s.\n' "$public_url"
+    printf ' Only ALLOWED_EMAIL=%s can authenticate.\n' "$allowed"
+  fi
+  printf '\n'
+  printf ' Logs are prefixed with [mcp] and [tunnel]. Press Ctrl-C to stop everything.\n'
+  printf '========================================================================\n'
+  printf '\n'
+}
+
+supervise() {
+  local rc=0
+
+  while :; do
+    if ! kill -0 "$MCP_PID" 2>/dev/null; then
+      set +e
+      wait "$MCP_PID" 2>/dev/null
+      rc=$?
+      set -e
+      (( rc == 0 )) && rc=1
+      err "MCP server exited unexpectedly (exit ${rc}). Stopping the Cloudflare tunnel."
+      exit "$rc"
+    fi
+    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+      set +e
+      wait "$TUNNEL_PID" 2>/dev/null
+      rc=$?
+      set -e
+      (( rc == 0 )) && rc=1
+      err "Cloudflare tunnel runner exited unexpectedly (exit ${rc}). Stopping the MCP server."
+      printf '[dev] Hint: if Wrangler asked to log in or download cloudflared, run scripts/dev.sh manually once.\n' >&2
+      exit "$rc"
+    fi
+    sleep 0.5
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+INSECURE_FLAG=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --insecure-local-dev)
+      INSECURE_FLAG=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      err "Unknown argument: $1"
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+cd -- "$PROJECT_ROOT"
+
+# ---------------------------------------------------------------------------
+# Load and validate .env
+# ---------------------------------------------------------------------------
+if [[ ! -f "$ENV_FILE" ]]; then
+  err "No .env file found at ${ENV_FILE}."
+  cat >&2 <<'EOF'
+[dev] Create .env from the example first:
+[dev]     cp .env.example .env
+[dev] Then let the Cloudflare setup script create the Access application, tunnel config
+[dev] and write CF_TEAM_DOMAIN / CF_ACCESS_AUD into .env (see scripts/setup_cloudflare.py):
+[dev]     uv run python scripts/setup_cloudflare.py
+[dev] For local-only testing without Cloudflare Access, quote any placeholder values in
+[dev] .env and run: scripts/dev.sh --insecure-local-dev
+EOF
+  exit 1
+fi
+
+# .env is shell-sourced, so catch the one dangerous placeholder pattern up front:
+# an unquoted CF_TEAM_DOMAIN=https://<your-team>.cloudflareaccess.com would be parsed
+# as I/O redirection and fail with a confusing "No such file or directory" error.
+UNQUOTED_ANGLE_RE="^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=[^\"'#]*[<>]"
+if grep -Eq "$UNQUOTED_ANGLE_RE" "$ENV_FILE"; then
+  bad_lines="$(grep -En "$UNQUOTED_ANGLE_RE" "$ENV_FILE" | cut -d: -f1 | tr '\n' ' ')"
+  err ".env has an unquoted '<' or '>' on line(s): ${bad_lines% } (likely the CF_TEAM_DOMAIN placeholder)."
+  cat >&2 <<'EOF'
+[dev] That line cannot be safely loaded by bash, so scripts/dev.sh stopped before sourcing .env.
+[dev] Fix it in one of two ways:
+[dev]   1. Run the Cloudflare setup script to write your real team domain and Access AUD:
+[dev]        uv run python scripts/setup_cloudflare.py
+[dev]   2. Or quote the placeholder value in .env, for example:
+[dev]        CF_TEAM_DOMAIN='https://<your-team>.cloudflareaccess.com'
+[dev]      then run: scripts/dev.sh --insecure-local-dev
+EOF
+  exit 1
+fi
+
+info "Loading ${ENV_FILE}"
+set -a
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+set +a
+
+# UV_BIN may come from the environment (launchd plist) or .env; default to `uv`.
+UV_BIN="${UV_BIN:-uv}"
+
+# Insecure mode: --insecure-local-dev flag or INSECURE_LOCAL_DEV=1 (env or .env).
+case "${INSECURE_LOCAL_DEV:-0}" in
+  1|true|TRUE|yes|YES|on|ON) INSECURE=1 ;;
+  0|""|false|FALSE|no|NO|off|OFF) INSECURE=0 ;;
+  *) warn "Unrecognized INSECURE_LOCAL_DEV='${INSECURE_LOCAL_DEV}'; treating it as disabled." ;;
+esac
+if [[ "$INSECURE_FLAG" == "1" ]]; then
+  INSECURE=1
+fi
+
+check_required() {
+  local name="$1" hint="$2" value="${!1:-}"
+  if [[ -z "$value" ]]; then
+    err "${name} is missing or empty in ${ENV_FILE}."
+    printf '[dev] %s\n' "$hint" >&2
+    exit 1
+  fi
+}
+
+check_required DOMAIN "Set DOMAIN to the public hostname only, e.g. DOMAIN=mcp.meizuflux.com"
+check_required TUNNEL_NAME "Set TUNNEL_NAME to the Cloudflare Tunnel name, e.g. TUNNEL_NAME=local-gemini-mcp"
+check_required LOCAL_PORT "Set LOCAL_PORT to the local listener port, e.g. LOCAL_PORT=9000"
+
+DOMAIN_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+if [[ ! "$DOMAIN" =~ $DOMAIN_RE ]]; then
+  err "DOMAIN='${DOMAIN}' is not a bare hostname."
+  printf '[dev] Use only the hostname (no https://, path, or placeholder), e.g. DOMAIN=mcp.meizuflux.com\n' >&2
+  exit 1
+fi
+
+TUNNEL_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+if [[ ! "$TUNNEL_NAME" =~ $TUNNEL_NAME_RE ]]; then
+  err "TUNNEL_NAME='${TUNNEL_NAME}' contains unsupported characters."
+  printf '[dev] Use letters, digits, ".", "_" or "-", starting with a letter or digit (no spaces or leading dash).\n' >&2
+  exit 1
+fi
+
+PORT_RE='^[0-9]+$'
+if [[ ! "$LOCAL_PORT" =~ $PORT_RE ]] || (( ${#LOCAL_PORT} > 5 )) || (( 10#$LOCAL_PORT < 1 || 10#$LOCAL_PORT > 65535 )); then
+  err "LOCAL_PORT='${LOCAL_PORT}' is not a valid TCP port (1-65535)."
+  exit 1
+fi
+LOCAL_PORT=$((10#$LOCAL_PORT))
+
+if [[ "$INSECURE" == "1" ]]; then
+  cat >&2 <<'EOF'
+
+[dev] **********************************************************************
+[dev] * WARNING: INSECURE LOCAL DEV MODE                                   *
+[dev] * Cloudflare Access JWT verification is DISABLED on the MCP server.  *
+[dev] * Anyone who can reach the tunnel URL can call this server.          *
+[dev] * Use only for local testing; stop the tunnel when you are done.     *
+[dev] **********************************************************************
+
+EOF
+else
+  if [[ -z "${CF_ACCESS_AUD:-}" ]]; then
+    err "CF_ACCESS_AUD is missing or empty in ${ENV_FILE}."
+    cat >&2 <<'EOF'
+[dev] Normal mode needs your Cloudflare Access application audience (AUD) tag so the
+[dev] MCP server can verify Access JWTs. Run the Cloudflare setup script to create the
+[dev] Access application and write CF_TEAM_DOMAIN / CF_ACCESS_AUD into .env:
+[dev]     uv run python scripts/setup_cloudflare.py
+[dev] For local-only testing without Access verification, run:
+[dev]     scripts/dev.sh --insecure-local-dev
+EOF
+    exit 1
+  fi
+  if [[ "$CF_ACCESS_AUD" == *"<"* || "$CF_ACCESS_AUD" == *">"* || "$CF_ACCESS_AUD" =~ $SPACE_RE ]]; then
+    err "CF_ACCESS_AUD='${CF_ACCESS_AUD}' is still a placeholder or contains whitespace."
+    printf '[dev] Run scripts/setup_cloudflare.py to populate it, or use scripts/dev.sh --insecure-local-dev for local-only testing.\n' >&2
+    exit 1
+  fi
+
+  if [[ -z "${CF_TEAM_DOMAIN:-}" ]]; then
+    err "CF_TEAM_DOMAIN is missing or empty in ${ENV_FILE}."
+    cat >&2 <<'EOF'
+[dev] Normal mode needs your Zero Trust team domain, e.g. https://myteam.cloudflareaccess.com.
+[dev] Run the Cloudflare setup script to discover it and write CF_TEAM_DOMAIN / CF_ACCESS_AUD into .env:
+[dev]     uv run python scripts/setup_cloudflare.py
+[dev] For local-only testing without Access verification, run:
+[dev]     scripts/dev.sh --insecure-local-dev
+EOF
+    exit 1
+  fi
+  if [[ "$CF_TEAM_DOMAIN" == *"<"* || "$CF_TEAM_DOMAIN" == *">"* || "$CF_TEAM_DOMAIN" == *"your-team"* ]]; then
+    err "CF_TEAM_DOMAIN in ${ENV_FILE} is still the placeholder: ${CF_TEAM_DOMAIN}"
+    cat >&2 <<'EOF'
+[dev] Run the Cloudflare setup script to discover your Zero Trust team domain and fill in .env:
+[dev]     uv run python scripts/setup_cloudflare.py
+[dev] Or set it manually, e.g. CF_TEAM_DOMAIN=https://myteam.cloudflareaccess.com (no trailing slash).
+[dev] For local-only testing without Access verification, run:
+[dev]     scripts/dev.sh --insecure-local-dev
+EOF
+    exit 1
+  fi
+  if [[ "$CF_TEAM_DOMAIN" != https://* || "$CF_TEAM_DOMAIN" == */ || "$CF_TEAM_DOMAIN" =~ $SPACE_RE ]]; then
+    err "CF_TEAM_DOMAIN='${CF_TEAM_DOMAIN}' must be an https:// URL with no trailing slash or whitespace (e.g. https://myteam.cloudflareaccess.com)."
+    exit 1
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Required tools
+# ---------------------------------------------------------------------------
+if ! command -v "$UV_BIN" >/dev/null 2>&1; then
+  if [[ "$UV_BIN" == "uv" ]]; then
+    err "'uv' was not found on PATH."
+    printf '[dev] Install uv (https://docs.astral.sh/uv/, e.g. brew install uv) or set UV_BIN=/absolute/path/to/uv.\n' >&2
+  else
+    err "UV_BIN='${UV_BIN}' was not found or is not executable."
+    printf '[dev] Set UV_BIN to the absolute path of uv (run: command -v uv), or unset it to use uv from PATH.\n' >&2
+  fi
+  printf '[dev] Under launchd, make sure the plist PATH includes the directory containing uv.\n' >&2
+  printf '[dev] Current PATH: %s\n' "$PATH" >&2
+  exit 127
+fi
+
+if ! command -v npx >/dev/null 2>&1; then
+  err "'npx' was not found on PATH. It ships with Node.js and is required for the Cloudflare tunnel (Wrangler)."
+  cat >&2 <<'EOF'
+[dev] Install Node.js, for example: brew install node
+[dev] Make sure the directory containing npx is on PATH. If you run this under launchd,
+[dev] add that directory to the plist PATH (/opt/homebrew/bin and /usr/local/bin are the usual spots).
+EOF
+  printf '[dev] Current PATH: %s\n' "$PATH" >&2
+  exit 127
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  err "'curl' was not found on PATH (needed for the local health check)."
+  printf '[dev] Current PATH: %s\n' "$PATH" >&2
+  exit 127
+fi
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+ensure_tunnel
+setup_streams
+start_mcp
+wait_for_health
+start_tunnel
+print_banner
+supervise
