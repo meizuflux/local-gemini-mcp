@@ -148,7 +148,7 @@ class FakeCloudflare:
             else [{"type": "public", "uri": DOMAIN}],
             "session_duration": "24h",
             "app_launcher_visible": False,
-            "oauth_configuration": {"enabled": True},
+            "oauth_configuration": copy.deepcopy(setup.desired_oauth_configuration()),
             "policy_refs": [dict(ref) for ref in (policy_refs or [])],
         }
         app.update(overrides)
@@ -818,7 +818,16 @@ def test_full_setup_creates_everything_then_second_run_is_unchanged(
     assert app["destinations"] == [{"type": "public", "uri": DOMAIN}]
     assert app["session_duration"] == "24h"
     assert app["app_launcher_visible"] is False
-    assert app["oauth_configuration"] == {"enabled": True}
+    assert app["oauth_configuration"] == setup.desired_oauth_configuration()
+    assert app["oauth_configuration"]["dynamic_client_registration"]["enabled"] is True
+    assert set(app["oauth_configuration"]["dynamic_client_registration"]["allowed_uris"]) == {
+        "https://oauth-redirect.googleusercontent.com/r/*",
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+        "https://oauth-redirect-test.googleusercontent.com/r/*",
+        "https://oauth-redirect.googleusercontent.com/a/*",
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
+        "https://oauth-redirect-test.googleusercontent.com/a/*",
+    }
     assert app["policy_refs"] == [{"id": policy["id"], "precedence": 1}]
 
     # App create payload only used writable fields accepted by create + update.
@@ -937,7 +946,7 @@ def test_update_existing_resources_then_unchanged(cloud: FakeCloudflare, tmp_pat
     assert cloud.apps[0]["id"] == old_app["id"]
     assert cloud.apps[0]["name"] == f"Gemini MCP - {DOMAIN}"
     assert cloud.apps[0]["session_duration"] == "24h"
-    assert cloud.apps[0]["oauth_configuration"] == {"enabled": True}
+    assert cloud.apps[0]["oauth_configuration"] == setup.desired_oauth_configuration()
     assert cloud.apps[0]["policy_refs"] == [{"id": old_policy["id"], "precedence": 1}]
     assert "Tunnel ingress: updated" in stdout
     assert "DNS record: updated" in stdout
@@ -957,6 +966,79 @@ def test_update_existing_resources_then_unchanged(cloud: FakeCloudflare, tmp_pat
 # ---------------------------------------------------------------------------
 # Access policy matching / dedupe / preservation
 # ---------------------------------------------------------------------------
+
+
+def test_setup_reconciles_gemini_redirect_uris_for_managed_oauth_dcr(
+    cloud: FakeCloudflare, tmp_path: Path
+) -> None:
+    state = setup_complete_state(cloud)
+    # Simulate an app created before the allowlist fix: DCR on, no allowed URIs.
+    state["app"]["oauth_configuration"] = {
+        "enabled": True,
+        "dynamic_client_registration": {
+            "enabled": True,
+            "allow_any_on_localhost": True,
+            "allow_any_on_loopback": True,
+        },
+    }
+    env_file = make_env_file(tmp_path, team=TEAM_DOMAIN, aud=state["app"]["aud"])
+    runner = make_runner(cloud)
+
+    rc, stdout, stderr = invoke(
+        cloud, env_file, environ={"CLOUDFLARE_API_TOKEN": TEST_TOKEN}, runner=runner
+    )
+    assert rc == 0, stderr + stdout
+    app = cloud.apps[0]
+    assert app["oauth_configuration"] == setup.desired_oauth_configuration()
+    allowed = app["oauth_configuration"]["dynamic_client_registration"]["allowed_uris"]
+    assert allowed == list(setup.GEMINI_REDIRECT_URIS)
+    app_puts = [
+        r
+        for r in cloud.requests
+        if r["method"] == "PUT" and r["path"].endswith(f"/access/apps/{app['id']}")
+    ]
+    assert len(app_puts) == 1
+    assert app_puts[0]["json"]["oauth_configuration"] == setup.desired_oauth_configuration()
+
+    # A second run sees all six URIs and makes no mutating calls.
+    cloud.requests.clear()
+    rc, stdout2, stderr2 = invoke(
+        cloud, env_file, environ={"CLOUDFLARE_API_TOKEN": TEST_TOKEN}, runner=runner
+    )
+    assert rc == 0, stderr2 + stdout2
+    assert cloud.mutating_requests == []
+    assert "unchanged" in stdout2
+
+
+def test_existing_extra_oauth_redirect_uris_are_preserved(
+    cloud: FakeCloudflare, tmp_path: Path
+) -> None:
+    state = setup_complete_state(cloud)
+    extra_uri = "https://claude.ai/api/mcp/auth_callback"
+    state["app"]["oauth_configuration"]["dynamic_client_registration"]["allowed_uris"].append(extra_uri)
+    env_file = make_env_file(tmp_path, team=TEAM_DOMAIN, aud=state["app"]["aud"])
+    runner = make_runner(cloud)
+
+    # With all Gemini URIs + an extra client URI present, the app is unchanged.
+    rc, stdout, stderr = invoke(
+        cloud, env_file, environ={"CLOUDFLARE_API_TOKEN": TEST_TOKEN}, runner=runner
+    )
+    assert rc == 0, stderr + stdout
+    assert cloud.mutating_requests == []
+    assert extra_uri in cloud.apps[0]["oauth_configuration"]["dynamic_client_registration"]["allowed_uris"]
+
+    # Force an app update; the unrelated redirect URI must survive the PUT.
+    cloud.apps[0]["name"] = "Old name"
+    cloud.requests.clear()
+    rc, stdout2, stderr2 = invoke(
+        cloud, env_file, environ={"CLOUDFLARE_API_TOKEN": TEST_TOKEN}, runner=runner
+    )
+    assert rc == 0, stderr2 + stdout2
+    allowed = cloud.apps[0]["oauth_configuration"]["dynamic_client_registration"]["allowed_uris"]
+    assert extra_uri in allowed
+    assert all(uri in allowed for uri in setup.GEMINI_REDIRECT_URIS)
+    assert cloud.apps[0]["name"] == f"Gemini MCP - {DOMAIN}"
+    assert cloud.mutating_requests  # the forced update happened
 
 
 def test_policy_matching_helpers() -> None:

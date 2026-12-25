@@ -16,11 +16,13 @@ Idempotent, end-to-end setup used once (and safe to re-run after config changes)
   5. Reconciles the remote tunnel ingress configuration (PUT replaces ingress):
      ``DOMAIN -> http://127.0.0.1:LOCAL_PORT`` plus a catch-all ``http_status:404``.
   6. Reconciles a proxied CNAME ``DOMAIN -> <tunnel_id>.cfargotunnel.com`` (TTL auto).
-  7. Reconciles a self-hosted Access application with Managed OAuth enabled and
-     exactly one allow policy for ``ALLOWED_EMAIL`` (case-insensitive). Current
-     Cloudflare docs recommend reusable policies referenced from the app's
-     ``policies`` array; app-scoped ``/access/apps/{app_id}/policies`` endpoints
-     are deprecated and are not used here.
+  7. Reconciles a self-hosted Access application with Managed OAuth enabled,
+     Dynamic Client Registration enabled, the six official Google/Gemini OAuth
+     redirect URI patterns allowlisted (plus any extra URIs already present),
+     and exactly one allow policy for ``ALLOWED_EMAIL`` (case-insensitive).
+     Current Cloudflare docs recommend reusable policies referenced from the
+     app's ``policies`` array; app-scoped ``/access/apps/{app_id}/policies``
+     endpoints are deprecated and are not used here.
   8. Writes discovered ``CF_TEAM_DOMAIN``, the app's ``CF_ACCESS_AUD`` and the
      non-secret ``CLOUDFLARE_ACCOUNT_ID`` (needed by Wrangler tunnel commands)
      into the env file atomically, preserving comments and unrelated lines.
@@ -75,6 +77,20 @@ DEFAULT_LOCAL_PORT = 9000
 
 APP_TYPE = "self_hosted"
 APP_SESSION_DURATION = "24h"
+
+# Official Google Connected Apps / Gemini OAuth redirect URIs
+# (https://developers.google.com/connected-apps/mcp/oauth). Gemini's Dynamic
+# Client Registration sends all six; Cloudflare Access rejects the registration
+# unless every one is allowlisted (wildcards after the trailing slash are
+# supported by Access Managed OAuth).
+GEMINI_REDIRECT_URIS: tuple[str, ...] = (
+    "https://oauth-redirect.googleusercontent.com/r/*",
+    "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+    "https://oauth-redirect-test.googleusercontent.com/r/*",
+    "https://oauth-redirect.googleusercontent.com/a/*",
+    "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
+    "https://oauth-redirect-test.googleusercontent.com/a/*",
+)
 
 # Cloudflare error codes that indicate authentication/authorization problems.
 # 403 is always treated as a permission problem; 401 / these codes are treated
@@ -1022,7 +1038,53 @@ def desired_policy_body(cfg: Config, *, include_empty_restrictions: bool = False
     return body
 
 
-def desired_app_body(cfg: Config) -> dict[str, Any]:
+def desired_oauth_configuration(extra_allowed_uris: Sequence[str] = ()) -> dict[str, Any]:
+    """Managed OAuth config that lets Gemini register itself via DCR.
+
+    Cloudflare enables Dynamic Client Registration by default when Managed OAuth
+    is enabled, but with no hosted redirect URIs allowed. Gemini registers all
+    six Google redirect URIs at once and rejects partial registrations, so all
+    six patterns must be present. Any additional redirect URIs already on the
+    app are preserved so other MCP clients keep working.
+    """
+    allowed_uris = list(GEMINI_REDIRECT_URIS)
+    for uri in extra_allowed_uris:
+        if isinstance(uri, str) and uri and uri not in allowed_uris:
+            allowed_uris.append(uri)
+    return {
+        "enabled": True,
+        "dynamic_client_registration": {
+            "enabled": True,
+            "allow_any_on_localhost": True,
+            "allow_any_on_loopback": True,
+            "allowed_uris": allowed_uris,
+        },
+    }
+
+
+def _existing_extra_allowed_uris(app: Mapping[str, Any] | None) -> list[str]:
+    """Return non-Gemini redirect URIs already configured on an existing app."""
+    if not isinstance(app, Mapping):
+        return []
+    oauth = app.get("oauth_configuration")
+    if not isinstance(oauth, Mapping):
+        return []
+    dcr = oauth.get("dynamic_client_registration")
+    if not isinstance(dcr, Mapping):
+        return []
+    raw_uris = dcr.get("allowed_uris")
+    if not isinstance(raw_uris, list):
+        return []
+    extras: list[str] = []
+    for uri in raw_uris:
+        if isinstance(uri, str) and uri and uri not in GEMINI_REDIRECT_URIS and uri not in extras:
+            extras.append(uri)
+    return extras
+
+
+def desired_app_body(
+    cfg: Config, *, extra_allowed_uris: Sequence[str] = ()
+) -> dict[str, Any]:
     # These fields are accepted by both POST and PUT; read-only response fields
     # (id, aud, created_at, updated_at, account_id, ...) are never sent.
     return {
@@ -1032,7 +1094,7 @@ def desired_app_body(cfg: Config) -> dict[str, Any]:
         "destinations": [{"type": "public", "uri": cfg.domain}],
         "session_duration": APP_SESSION_DURATION,
         "app_launcher_visible": False,
-        "oauth_configuration": {"enabled": True},
+        "oauth_configuration": desired_oauth_configuration(extra_allowed_uris),
     }
 
 
@@ -1369,6 +1431,22 @@ def app_mismatches(app: Mapping[str, Any], cfg: Config) -> list[str]:
     oauth = app.get("oauth_configuration")
     if not (isinstance(oauth, dict) and oauth.get("enabled") is True):
         mismatches.append("oauth_configuration.enabled")
+    else:
+        dcr = oauth.get("dynamic_client_registration")
+        if not (isinstance(dcr, dict) and dcr.get("enabled") is True):
+            mismatches.append("oauth_configuration.dynamic_client_registration.enabled")
+        else:
+            if dcr.get("allow_any_on_localhost") is not True:
+                mismatches.append("oauth_configuration.dynamic_client_registration.allow_any_on_localhost")
+            if dcr.get("allow_any_on_loopback") is not True:
+                mismatches.append("oauth_configuration.dynamic_client_registration.allow_any_on_loopback")
+            existing_uris = dcr.get("allowed_uris")
+            if not isinstance(existing_uris, list) or any(
+                required not in existing_uris for required in GEMINI_REDIRECT_URIS
+            ):
+                mismatches.append(
+                    "oauth_configuration.dynamic_client_registration.allowed_uris (Gemini redirect URIs)"
+                )
     return mismatches
 
 
@@ -2317,7 +2395,9 @@ def reconcile_access(
         [{"id": p.get("id"), "precedence": p.get("precedence")} for p in attached]
     ) != arrangement(desired_refs)
 
-    app_base = desired_app_body(cfg)
+    app_base = desired_app_body(
+        cfg, extra_allowed_uris=_existing_extra_allowed_uris(app)
+    )
 
     if app is None:
         payload = {**app_base, "policies": desired_refs}
