@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Pre-flight helper for scripts/bootstrap.sh.
 
-Usage: python scripts/_bootstrap_config.py ENV_FILE [WORKSPACE_ARG] [CALLER_PWD]
+Usage: python scripts/_bootstrap_config.py ENV_FILE [WORKSPACE_ARG] [CALLER_PWD] [--save-token]
 
 Checks that CLOUDFLARE_API_TOKEN is available (real environment beats .env) and
 that WORKSPACE_ROOT resolves to an existing directory other than '/'. Persists
 the resolved WORKSPACE_ROOT into ENV_FILE (atomically, preserving comments) and
-prints it on stdout.
+prints it on stdout. With ``--save-token``, CLOUDFLARE_API_TOKEN from the
+environment is also saved into ENV_FILE and the file mode is tightened to 600.
 
 Exit codes: 3 = token missing, 4 = workspace missing/invalid.
 """
@@ -26,13 +27,18 @@ PLACEHOLDER_WORKSPACE = "/absolute/path/to/your/repo"
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        print("usage: _bootstrap_config.py ENV_FILE [WORKSPACE_ARG] [CALLER_PWD]", file=sys.stderr)
+    save_token = "--save-token" in argv
+    positional = [value for value in argv if value != "--save-token"]
+    if not positional:
+        print(
+            "usage: _bootstrap_config.py ENV_FILE [WORKSPACE_ARG] [CALLER_PWD] [--save-token]",
+            file=sys.stderr,
+        )
         return 2
 
-    env_file = Path(argv[0]).expanduser()
-    arg_workspace = argv[1].strip() if len(argv) > 1 else ""
-    caller_pwd = Path(argv[2]) if len(argv) > 2 and argv[2] else Path.cwd()
+    env_file = Path(positional[0]).expanduser()
+    arg_workspace = positional[1].strip() if len(positional) > 1 else ""
+    caller_pwd = Path(positional[2]) if len(positional) > 2 and positional[2] else Path.cwd()
 
     try:
         file_values = {
@@ -71,8 +77,21 @@ def main(argv: list[str]) -> int:
     if not resolved.is_dir() or resolved == Path("/"):
         return 4
 
+    updates: dict[str, str] = {}
     if file_values.get("WORKSPACE_ROOT") != str(resolved):
-        setup.update_env_file(env_file, {"WORKSPACE_ROOT": str(resolved)})
+        updates["WORKSPACE_ROOT"] = str(resolved)
+    if save_token and file_values.get("CLOUDFLARE_API_TOKEN") != token:
+        # Non-empty token from the environment (exported or interactively
+        # prompted by bootstrap.sh); never passed through argv.
+        updates["CLOUDFLARE_API_TOKEN"] = token
+
+    if updates:
+        setup.update_env_file(env_file, updates)
+        if save_token:
+            try:
+                os.chmod(env_file, 0o600)
+            except OSError:
+                pass
 
     print(resolved)
     return 0

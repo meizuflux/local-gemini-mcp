@@ -6,7 +6,10 @@
 #   1. Creates .env from .env.example if it does not exist yet.
 #   2. Validates WORKSPACE_ROOT (argument, exported env var, or existing .env)
 #      and persists the resolved absolute path into .env.
-#   3. Verifies CLOUDFLARE_API_TOKEN is available (exported or in .env).
+#   3. Verifies CLOUDFLARE_API_TOKEN is available (exported or in .env). If it
+#      is missing in an interactive terminal, opens the Cloudflare API Tokens
+#      page once, prompts for the token with hidden input, and saves it to the
+#      gitignored .env (mode 600) after provisioning succeeds.
 #   4. Runs `uv sync`.
 #   5. Runs scripts/setup_cloudflare.py (tunnel, ingress, DNS, Access + Managed
 #      OAuth, writes CF_TEAM_DOMAIN / CF_ACCESS_AUD / CLOUDFLARE_ACCOUNT_ID).
@@ -18,15 +21,16 @@
 #
 # Prerequisites:
 #   - uv, Node.js (npx), curl, git.
-#   - A scoped Cloudflare API token exported in your shell or present in .env:
-#       export CLOUDFLARE_API_TOKEN="..."
-#     Required permissions: Zone:Read, DNS:Edit, Account Cloudflare Tunnel:Edit,
-#     Account Access: Apps and Policies:Edit, and (for team-domain discovery)
-#     Account Access: Organizations, Identity Providers, and Groups:Read.
+#   - A scoped Cloudflare API token: either export CLOUDFLARE_API_TOKEN="..."
+#     or let the interactive prompt collect it. Required permissions:
+#     Zone:Read, DNS:Edit, Account Cloudflare Tunnel:Edit, Account Access:
+#     Apps and Policies:Edit, and (for team-domain discovery) Account Access:
+#     Organizations, Identity Providers, and Groups:Read.
 #
-# This script never prints or logs the API token. The token stays in your shell
-# environment for scripts/setup_cloudflare.py and is read from .env by dev.sh;
-# dev.sh forwards it only to Wrangler, never to the MCP server.
+# This script never prints or logs the API token. The prompted token is saved
+# only to the gitignored .env (chmod 600) after setup succeeds; dev.sh forwards
+# it only to Wrangler, never to the MCP server.
+# Set BOOTSTRAP_NO_OPEN=1 to skip opening the dashboard page automatically.
 
 set -Eeuo pipefail
 
@@ -47,8 +51,10 @@ usage() {
 Usage: ${SCRIPT_NAME} [--setup-only] [--help] [WORKSPACE_ROOT]
 
 One-command first-run setup: creates .env if needed, syncs Python dependencies,
-provisions Cloudflare (tunnel, ingress, DNS, Access Managed OAuth), and starts
-the local MCP server + Cloudflare tunnel.
+prompts for a Cloudflare API token if needed (hidden input), provisions
+Cloudflare (tunnel, ingress, DNS, Access Managed OAuth), and starts the local
+MCP server + Cloudflare tunnel. The prompted token is saved to the gitignored
+.env (mode 600) after setup succeeds.
 
 Arguments:
   WORKSPACE_ROOT   Absolute path (or path relative to your current directory) of
@@ -59,14 +65,18 @@ Options:
   --setup-only     Provision and write .env, but do not start dev.sh afterward.
   -h, --help       Show this help and exit.
 
-Before running:
-  export CLOUDFLARE_API_TOKEN="..."
+Typical first run (no export needed):
   ${SCRIPT_NAME} /absolute/path/to/your/repo
 
-The token needs Zone:Read, DNS:Edit, Account Cloudflare Tunnel:Edit, Account
-Access: Apps and Policies:Edit, and Account Access: Organizations, Identity
-Providers, and Groups:Read (team-domain discovery). Account resources: the
-account that owns ROOT_ZONE; Zone resources: ROOT_ZONE.
+Non-interactive / CI run:
+  export CLOUDFLARE_API_TOKEN="..."
+  ${SCRIPT_NAME} --setup-only /absolute/path/to/your/repo
+
+Token permissions needed (create at https://dash.cloudflare.com/profile/api-tokens):
+  Zone:Read, DNS:Edit, Account Cloudflare Tunnel:Edit, Account Access: Apps and
+  Policies:Edit, and Account Access: Organizations, Identity Providers, and
+  Groups:Read (team-domain discovery). Account resources: the account that owns
+  ROOT_ZONE; Zone resources: ROOT_ZONE.
 EOF
 }
 
@@ -103,6 +113,43 @@ show_workspace_help() {
 [bootstrap] Alternatively set WORKSPACE_ROOT=/absolute/path in .env and re-run.
 EOF
 }
+
+# Print only the token on stdout; all instructions/prompts go to stderr.
+prompt_for_token() {
+  local url="https://dash.cloudflare.com/profile/api-tokens"
+  local token_input=""
+
+  cat >&2 <<EOF
+[bootstrap] CLOUDFLARE_API_TOKEN is not set (checked your environment and .env).
+[bootstrap] Create a Custom Token at:
+[bootstrap]   ${url}
+[bootstrap] with these permissions:
+[bootstrap]   Zone    | Zone                                                  | Read
+[bootstrap]   Zone    | DNS                                                   | Edit
+[bootstrap]   Account | Cloudflare Tunnel                                     | Edit
+[bootstrap]   Account | Access: Apps and Policies                             | Edit
+[bootstrap]   Account | Access: Organizations, Identity Providers, and Groups | Read
+[bootstrap]   Account resources: your Cloudflare account (owner of ROOT_ZONE)
+[bootstrap]   Zone resources:    specific zone -> ROOT_ZONE
+EOF
+
+  if [[ -z "${BOOTSTRAP_NO_OPEN:-}" ]] && command -v open >/dev/null 2>&1; then
+    if open "$url" >/dev/null 2>&1; then
+      info "Opened ${url} in your browser."
+    else
+      info "Open ${url} to create the token."
+    fi
+  else
+    info "Open ${url} to create the token."
+  fi
+
+  printf '[bootstrap] Paste token (hidden input; empty to cancel): ' >&2
+  IFS= read -r -s token_input || true
+  printf '\n' >&2
+  # Strip pasted whitespace/CR/LF; API tokens contain no whitespace.
+  printf '%s' "$token_input" | tr -d '[:space:]'
+}
+
 
 SETUP_ONLY=0
 WORKSPACE_ARG=""
@@ -168,10 +215,36 @@ fi
 # process so real environment variables take precedence over .env without
 # exporting stale .env values into this shell (dev.sh must re-read the freshly
 # updated .env after setup_cloudflare.py runs).
-set +e
-FINAL_WORKSPACE="$("$UV_BIN" run --quiet python "${SCRIPT_DIR}/_bootstrap_config.py" "$ENV_FILE" "$WORKSPACE_ARG" "$CALLER_PWD")"
-CHECK_RC=$?
-set -e
+PROMPTED_TOKEN=0
+run_preflight() {
+  set +e
+  FINAL_WORKSPACE="$("$UV_BIN" run --quiet python "${SCRIPT_DIR}/_bootstrap_config.py" "$ENV_FILE" "$WORKSPACE_ARG" "$CALLER_PWD")"
+  CHECK_RC=$?
+  set -e
+}
+
+run_preflight
+if [[ $CHECK_RC -eq 3 ]]; then
+  if [[ -t 0 ]]; then
+    set +e
+    TOKEN_INPUT="$(prompt_for_token)"
+    PROMPT_RC=$?
+    set -e
+    if [[ $PROMPT_RC -ne 0 || -z "$TOKEN_INPUT" ]]; then
+      printf '\n' >&2
+      show_token_help
+      exit 1
+    fi
+    export CLOUDFLARE_API_TOKEN="$TOKEN_INPUT"
+    unset TOKEN_INPUT
+    PROMPTED_TOKEN=1
+    info "Token received. It will be saved to $(basename "$ENV_FILE") after provisioning succeeds."
+    run_preflight
+  else
+    show_token_help
+    exit 1
+  fi
+fi
 
 if [[ $CHECK_RC -eq 3 ]]; then
   show_token_help
@@ -194,6 +267,14 @@ info "Provisioning Cloudflare (tunnel, ingress, DNS, Access Managed OAuth)..."
 if ! "$UV_BIN" run --quiet python scripts/setup_cloudflare.py --env-file "$ENV_FILE"; then
   err "Cloudflare setup failed. Fix the error above, then re-run: ${SCRIPT_NAME} ${FINAL_WORKSPACE}"
   exit 1
+fi
+
+if [[ "$PROMPTED_TOKEN" == "1" ]]; then
+  if "$UV_BIN" run --quiet python "${SCRIPT_DIR}/_bootstrap_config.py" "$ENV_FILE" "" "/" --save-token >/dev/null; then
+    info "Saved token to $(basename "$ENV_FILE") (gitignored, mode 600). Future runs: bash scripts/dev.sh"
+  else
+    warn "Could not save the token to $(basename "$ENV_FILE"); it remains exported only in this terminal."
+  fi
 fi
 
 if [[ "$SETUP_ONLY" == "1" ]]; then

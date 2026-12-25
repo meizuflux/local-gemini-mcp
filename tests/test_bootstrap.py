@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +63,29 @@ def test_bootstrap_helper_environment_token_wins_over_blank_dotenv(monkeypatch, 
     env_file = _env_file(tmp_path, token="")
     assert bootstrap_config.main([str(env_file), str(tmp_path), str(tmp_path)]) == 0
     assert dotenv_values(env_file)["WORKSPACE_ROOT"] == str(tmp_path.resolve())
+
+
+def test_bootstrap_helper_can_save_exported_token_with_mode_600(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "exported-token-to-save")
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    env_file = _env_file(tmp_path, token="")
+    os.chmod(env_file, 0o644)
+
+    rc = bootstrap_config.main([str(env_file), str(tmp_path), str(tmp_path), "--save-token"])
+    assert rc == 0
+    parsed = dotenv_values(env_file)
+    assert parsed["CLOUDFLARE_API_TOKEN"] == "exported-token-to-save"
+    assert parsed["WORKSPACE_ROOT"] == str(tmp_path.resolve())
+    assert "# comment must survive" in env_file.read_text(encoding="utf-8")
+    assert env_file.stat().st_mode & 0o777 == 0o600
+
+    # Without --save-token the helper never writes the token.
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    env_file2 = _env_file(second_dir, token="")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "should-not-be-persisted")
+    assert bootstrap_config.main([str(env_file2), str(tmp_path), str(tmp_path)]) == 0
+    assert dotenv_values(env_file2)["CLOUDFLARE_API_TOKEN"] == ""
 
 
 def test_bootstrap_helper_rejects_missing_or_invalid_workspace(monkeypatch, tmp_path):
