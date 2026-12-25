@@ -550,11 +550,37 @@ EOF
   exit 1
 fi
 
-info "Loading ${ENV_FILE}"
+# Snapshot already-set environment values for config keys so the process
+# environment takes precedence over .env (matching the Python config loader).
+# Without this, an exported CLOUDFLARE_API_TOKEN would be overwritten by the
+# blank CLOUDFLARE_API_TOKEN= line copied from .env.example.
+ENV_OVERRIDE_KEYS=(
+  DOMAIN ROOT_ZONE ALLOWED_EMAIL CF_TEAM_DOMAIN CF_ACCESS_AUD
+  CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_ZONE_ID
+  TUNNEL_NAME LOCAL_PORT WORKSPACE_ROOT READ_ONLY_DEFAULT READ_ONLY
+  DENY_GLOBS ALLOWED_CMD_PREFIXES MAX_OUTPUT_CHARS AUDIT_LOG_PATH LOG_LEVEL
+  UV_BIN INSECURE_LOCAL_DEV CLOUDFLARED_PATH
+)
+ENV_OVERRIDE_NAMES=()
+ENV_OVERRIDE_VALUES=()
+for _key in "${ENV_OVERRIDE_KEYS[@]}"; do
+  if [[ -n "${!_key+x}" ]]; then
+    ENV_OVERRIDE_NAMES+=("$_key")
+    ENV_OVERRIDE_VALUES+=("${!_key}")
+  fi
+done
+unset _key
+
+info "Loading ${ENV_FILE} (exported environment variables take precedence)"
 set -a
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 set +a
+
+for _idx in "${!ENV_OVERRIDE_NAMES[@]}"; do
+  printf -v "${ENV_OVERRIDE_NAMES[$_idx]}" '%s' "${ENV_OVERRIDE_VALUES[$_idx]}"
+done
+unset _idx ENV_OVERRIDE_KEYS ENV_OVERRIDE_NAMES ENV_OVERRIDE_VALUES
 
 # Deployment/control-plane credentials must never reach the MCP server process
 # (nor commands it spawns). Wrangler tunnel commands need API-token auth, so keep

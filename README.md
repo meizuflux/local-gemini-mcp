@@ -59,7 +59,48 @@ The `.env.example` placeholders already match the reference deployment: `DOMAIN=
 - MCP DNS-rebinding protection allows only `DOMAIN`, `DOMAIN:*`, `127.0.0.1`, `127.0.0.1:${LOCAL_PORT}`, `localhost`, and `localhost:${LOCAL_PORT}` as `Host` headers. Anything else gets `421`.
 - Cloudflare Access protects the hostname at the edge. The origin middleware independently verifies the Access JWT on every route except exact `/healthz`.
 
-## Quick start (macOS)
+## Quick start: two commands
+
+Prerequisites: macOS, [`uv`](https://docs.astral.sh/uv/), Node.js (`npx`), `curl`, and `git`. `rg` is optional.
+
+The only step that cannot be scripted from this repo is creating the first scoped Cloudflare API token (the token-creation UI itself requires an already-authenticated session). Do that once, then:
+
+```bash
+cd local-gemini-mcp
+
+# 1) One-time: export a scoped Cloudflare API token (or put it in .env)
+#    Permissions: Zone:Read, DNS:Edit, Account Cloudflare Tunnel:Edit,
+#    Account Access: Apps and Policies:Edit,
+#    Account Access: Organizations, Identity Providers, and Groups:Read.
+#    Resources: your account + zone meizuflux.com.
+export CLOUDFLARE_API_TOKEN="..."
+
+# 2) Bootstrap and run everything in one command
+./scripts/bootstrap.sh /absolute/path/to/your/repo
+```
+
+`scripts/bootstrap.sh` replaces the individual `cp .env.example .env`, `.env` editing, `uv sync`, `setup_cloudflare.py`, and `dev.sh` steps:
+
+1. Creates `.env` from `.env.example` if missing.
+2. Validates the workspace directory (argument, exported `WORKSPACE_ROOT`, or existing `.env`) and atomically persists the resolved absolute path as `WORKSPACE_ROOT` in `.env`.
+3. Checks that `CLOUDFLARE_API_TOKEN` is available; if not, prints the exact dashboard permission list and exits before changing anything else.
+4. Runs `uv sync`.
+5. Runs `scripts/setup_cloudflare.py` (tunnel, ingress, DNS, Access app + allow policy + Managed OAuth; writes `CF_TEAM_DOMAIN`, `CF_ACCESS_AUD`, and `CLOUDFLARE_ACCOUNT_ID` into `.env`).
+6. `exec`s `scripts/dev.sh` in the same terminal, so the server and Wrangler tunnel start in the foreground, Ctrl-C cleans both up, and the banner prints `https://mcp.meizuflux.com/mcp`.
+
+Useful variations:
+
+```bash
+./scripts/bootstrap.sh --setup-only /absolute/path/to/your/repo  # provision only; start later with bash scripts/dev.sh
+./scripts/bootstrap.sh                                           # reuse WORKSPACE_ROOT already saved in .env
+bash scripts/dev.sh                                              # everyday run after bootstrap (token exported or in .env)
+```
+
+If you export `CLOUDFLARE_API_TOKEN` only in your shell, remember to export it in each new terminal used to start `dev.sh`; putting it in the gitignored `.env` makes later `bash scripts/dev.sh` runs self-contained. `npx wrangler login` is not on this critical path because current Wrangler `tunnel` commands require API-token auth instead; it remains available for other Wrangler commands (see the manual steps below).
+
+## Manual setup (step by step, macOS)
+
+The two-command quick start above performs these steps for you (it skips the optional Wrangler login). Use this section if you want dry-run previews, each command separately, or the launchd setup.
 
 ### 1. Prerequisites
 
@@ -392,6 +433,7 @@ Coverage by file:
 - **`tests/test_commands.py`** — exit codes and workspace `cwd` scope; timeout kills the process group promptly (`exit_code: 124`); timeout hard cap of 120 s; bounded output truncation with notices; catastrophic-command blocklist (rm, sudo, mkfs, dd, curl-pipe-shell, fork bombs, diskutil, `.env`/key references, obfuscated wrappers) plus nested-command checks (`sh -c`/`bash -lc`, `eval`, `xargs`, `find -exec`, backtick and `$(...)` substitutions), with safe lookalikes still allowed; safe `rm -rf` inside the workspace; `ALLOWED_CMD_PREFIXES` single/multi-word prefixes, no-shell execution, rejection of chaining/redirection/substitution, and guards still applying; Cloudflare credentials stripped from the command environment.
 - **`tests/test_auth.py`** — valid mocked RS256 token accepted; email comparison case-insensitive; JWKS URL and `https://`/non-empty validation; required claims `exp`/`nbf`/`iss`/`aud`; expired and not-yet-valid tokens rejected; wrong `aud`, `iss`, `email`, and signature rejected; `HS256`/`none` rejected before key lookup; malformed, tampered, and oversized tokens rejected; JWKS fetch failure converted to auth error without leaking the token; middleware 401 matrix (missing, garbage, wrong aud, wrong email, expired, wrong issuer); valid RS256 accepted and only `/healthz` exempt; token material never logged.
 - **`tests/test_http.py`** — full ASGI app via `httpx.ASGITransport`: `/healthz` unauthenticated while `/mcp` and unknown routes reject missing/invalid JWTs with 401; Streamable HTTP `POST /mcp` with `Host: mcp.meizuflux.com` returns 200 (not 421) for `initialize`, `tools/list`, and `tools/call`; allowed host variants (`mcp.meizuflux.com:443`, `127.0.0.1:9000`, `localhost:9000`) accepted and `evil.example.com` rejected with 421; `write_file(".env")` and `rm -rf /` blocked over HTTP while non-zero command exit is a normal result; audit records verified; `READ_ONLY_DEFAULT` hides and refuses mutating tools; `--insecure-local-dev` bypasses JWT only for allowed hosts; real verifier rejects malformed/missing tokens offline.
+- **`tests/test_bootstrap.py`** — `bootstrap.sh --help`; pre-flight helper rejects missing tokens and missing/invalid workspaces; exported token beats a blank `.env` token; relative workspace paths resolve correctly and are persisted to `.env` (quoted when needed) without touching comments or writing the token.
 - **`tests/test_setup_cloudflare.py`** — offline and token-backed `--dry-run` make no mutating API requests and no file writes, and dry-run with existing resources only reads and plans updates; a full setup creates tunnel ingress, DNS CNAME, Access app/allow policy, and env values, and a second run reports everything unchanged (same for updating pre-existing resources); Access policy dedupe/matching (case-insensitive email, app matched by destination, preserving unrelated policies, pagination); `403`/`400` errors print exact permission, click-path, and schema remediation without leaking the token; DNS conflicts abort without deleting or mutating records; Wrangler tunnel parsing (table/JSON/ANSI), auth-failure token redaction, `--skip-tunnel-create`, and rejection of locally managed tunnels; atomic `.env` updates preserving comments/CRLF and replacing the `CF_TEAM_DOMAIN` placeholder after discovery.
 
 ## Project layout
@@ -415,6 +457,8 @@ local-gemini-mcp/
 │   ├── server.py                 # MCPServer tools, /healthz, Streamable HTTP app, host allowlist
 │   └── workspace.py              # list/read/search/git/edit/write/run implementations
 ├── scripts/
+│   ├── bootstrap.sh              # one-command setup + run (creates .env, syncs, provisions, execs dev.sh)
+│   ├── _bootstrap_config.py      # bootstrap pre-flight: token/workspace validation + WORKSPACE_ROOT write
 │   ├── dev.sh                    # loads .env, supervises server + Wrangler tunnel
 │   └── setup_cloudflare.py       # idempotent tunnel/DNS/Access Managed OAuth setup + .env writer
 ├── deploy/
@@ -422,6 +466,7 @@ local-gemini-mcp/
 └── tests/
     ├── conftest.py
     ├── test_auth.py
+    ├── test_bootstrap.py
     ├── test_commands.py
     ├── test_config.py
     ├── test_http.py
