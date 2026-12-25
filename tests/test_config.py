@@ -135,6 +135,20 @@ def test_insecure_flag_is_opt_in_and_bind_host_is_localhost_only():
     assert BIND_HOST == "127.0.0.1"
 
 
+def test_env_example_uses_requested_placeholders():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    assert "DOMAIN=mcp.meizuflux.com" in text
+    assert "ROOT_ZONE=meizuflux.com" in text
+    assert "ALLOWED_EMAIL=hello@meizuflux.com" in text
+    assert 'CF_TEAM_DOMAIN="https://<your-team>.cloudflareaccess.com"' in text
+    assert "TUNNEL_NAME=local-gemini-mcp" in text
+    assert "LOCAL_PORT=9000" in text
+    assert "READ_ONLY_DEFAULT=false" in text
+    assert "WORKSPACE_ROOT=/absolute/path/to/your/repo" in text
+
+
 def test_invalid_configuration_messages(workspace_root, tmp_path):
     common = {"AUDIT_LOG_PATH": str(tmp_path / "audit.jsonl")}
     with pytest.raises(ConfigError, match="DOMAIN"):

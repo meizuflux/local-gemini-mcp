@@ -45,10 +45,14 @@
     1. Test scripts/dev.sh manually in a terminal first. Confirm it loads
        .env, starts the server and tunnel, prints the banner, and serves
        Gemini. Fix any .env problems interactively before involving launchd.
-    2. Log in to Wrangler interactively once: `npx wrangler login`.
-       Wrangler's login flow needs a browser and terminal, and launchd cannot
-       drive it. The session is written to your home directory, so this agent
-       (same user) reuses it on later background starts.
+    2. Current Wrangler `tunnel` commands require API-token authentication
+       (OAuth `npx wrangler login` sessions do not include Cloudflare Tunnel
+       scopes yet). Make sure CLOUDFLARE_API_TOKEN (Account -> Cloudflare
+       Tunnel -> Edit) is exported in your shell or stored in .env, and that
+       CLOUDFLARE_ACCOUNT_ID is in .env (scripts/setup_cloudflare.py writes it
+       automatically). launchd runs dev.sh, which reads .env and forwards the
+       token only to the Wrangler subprocess, never to the MCP server. Run
+       `npx wrangler login` as well if you use other Wrangler commands.
     3. The first `npx wrangler tunnel run` may ask to download cloudflared.
        Answer that prompt during the manual run, or install cloudflared
        yourself (or point CLOUDFLARED_PATH at it in EnvironmentVariables) so
@@ -75,9 +79,9 @@
     - stdout (banner plus lines prefixed [mcp] and [tunnel]) goes to
       __LOG_DIR__/dev.out.log; dev.sh status, warnings and errors go to
       __LOG_DIR__/dev.err.log. The log directory must exist before bootstrap.
-    - Because KeepAlive is always on, a bad .env or expired Wrangler login
-      appears as repeating errors every ~10s in dev.err.log. Fix the cause,
-      then run kickstart or bootout + bootstrap.
+    - Because KeepAlive is always on, a bad .env, invalid/expired API token,
+      or missing account ID appears as repeating errors every ~10s in
+      dev.err.log. Fix the cause, then run kickstart or bootout + bootstrap.
 
   Placeholders and caveats:
 
@@ -87,9 +91,10 @@
       with JWT verification disabled and does NOT start the tunnel. It is for
       short foreground smoke tests only; never configure launchd or any
       background agent to run in insecure mode.
-    - If your Cloudflare user belongs to multiple accounts, set
-      CLOUDFLARE_ACCOUNT_ID in .env (or in EnvironmentVariables) so Wrangler
-      selects the right account without prompting in the background.
+    - If your Cloudflare user belongs to multiple accounts, make sure
+      CLOUDFLARE_ACCOUNT_ID in .env is the account that owns the zone (written
+      by setup_cloudflare.py), so Wrangler selects the right account without
+      prompting in the background.
 -->
 <plist version="1.0">
 <dict>

@@ -19,18 +19,27 @@
 #
 # Requirements:
 #   - uv (or UV_BIN=/abs/path/to/uv), curl, Node.js (npx), bash.
-#   - One-time interactive `npx wrangler login` in your terminal. Wrangler stores
-#     the session in your home directory, so later background/launchd runs reuse it.
+#   - Current Wrangler `tunnel` commands require API-token authentication
+#     (OAuth `wrangler login` tokens do not include Cloudflare Tunnel scopes yet):
+#     set CLOUDFLARE_API_TOKEN (Account -> Cloudflare Tunnel -> Edit) and let
+#     scripts/setup_cloudflare.py write CLOUDFLARE_ACCOUNT_ID into .env. The token
+#     is passed ONLY to the Wrangler tunnel subprocesses, never to the MCP server.
+#   - `npx wrangler login` is still useful for other Wrangler commands and is
+#     attempted automatically if no API token is present (future-proofing).
 #   - Wrangler may prompt to download cloudflared on first tunnel use. Since this
 #     script runs the tunnel non-interactively (stdin from /dev/null), run
 #     `npx wrangler tunnel run <TUNNEL_NAME>` once interactively first, or install
 #     cloudflared yourself / set CLOUDFLARED_PATH.
 #   - Normal mode requires CF_ACCESS_AUD and CF_TEAM_DOMAIN in .env (written by
-#     scripts/setup_cloudflare.py). Use --insecure-local-dev for local-only testing.
+#     scripts/setup_cloudflare.py). Use --insecure-local-dev for local-only testing
+#     (no tunnel is started).
 #
 # Optional environment overrides:
 #   UV_BIN                uv executable to run (default: uv). The launchd template
 #                         sets this to the absolute path of uv.
+#   CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
+#                         Read from the environment or .env; forwarded only to
+#                         Wrangler tunnel commands, stripped from the MCP server.
 #   INSECURE_LOCAL_DEV=1  Same effect as passing --insecure-local-dev.
 #
 # Compatible with macOS /bin/bash 3.2 (no bash 4+ features).
@@ -84,9 +93,12 @@ Options:
                         verification is DISABLED: local testing only.
   -h, --help            Show this help and exit.
 
-Settings are read from ${ENV_FILE}:
+Settings are read from ${ENV_FILE} or the process environment:
   Required:                      DOMAIN, TUNNEL_NAME, LOCAL_PORT
   Required (normal mode):        CF_ACCESS_AUD, CF_TEAM_DOMAIN
+  Wrangler auth (normal mode):   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+                                 (current Wrangler tunnel commands need API-token
+                                 auth; setup_cloudflare.py writes the account ID)
   Shown in the banner:           ALLOWED_EMAIL
 EOF
 }
@@ -210,12 +222,36 @@ trap 'on_signal HUP 129' HUP
 # ---------------------------------------------------------------------------
 # Wrangler helpers
 # ---------------------------------------------------------------------------
+# Wrangler tunnel commands currently authenticate with an API token rather than
+# OAuth login. Pass credentials only to the Wrangler subprocess so the MCP server
+# (and commands it runs) never inherit CLOUDFLARE_API_TOKEN.
+run_wrangler() {
+  if [[ -n "${WRANGLER_TOKEN:-}" && -n "${WRANGLER_ACCOUNT_ID:-}" ]]; then
+    CLOUDFLARE_API_TOKEN="$WRANGLER_TOKEN" CLOUDFLARE_ACCOUNT_ID="$WRANGLER_ACCOUNT_ID" \
+      npx --yes wrangler "$@"
+  elif [[ -n "${WRANGLER_TOKEN:-}" ]]; then
+    CLOUDFLARE_API_TOKEN="$WRANGLER_TOKEN" npx --yes wrangler "$@"
+  elif [[ -n "${WRANGLER_ACCOUNT_ID:-}" ]]; then
+    CLOUDFLARE_ACCOUNT_ID="$WRANGLER_ACCOUNT_ID" npx --yes wrangler "$@"
+  else
+    npx --yes wrangler "$@"
+  fi
+}
+
 auth_error_hint() {
   cat >&2 <<'EOF'
-[dev] Wrangler does not appear to be logged in (or the token/API credentials were rejected).
-[dev] Authenticate once in your terminal, then retry:
-[dev]     npx wrangler login
-[dev] Wrangler stores the session in your home directory, so launchd runs reuse it.
+[dev] Wrangler could not authenticate for tunnel commands.
+[dev] Current Wrangler tunnel commands require API-token authentication (an OAuth
+[dev] `npx wrangler login` session does not include Cloudflare Tunnel scopes yet):
+[dev]   1. Create/keep a scoped token with Account -> Cloudflare Tunnel -> Edit.
+[dev]   2. Export it or put it in .env:
+[dev]        CLOUDFLARE_API_TOKEN=...
+[dev]   3. Ensure CLOUDFLARE_ACCOUNT_ID is in .env; `uv run python scripts/setup_cloudflare.py`
+[dev]      discovers the account and writes it automatically.
+[dev]   4. Retry: bash scripts/dev.sh
+[dev] dev.sh forwards the token ONLY to Wrangler, never to the MCP server.
+[dev] (`npx wrangler login` is still used automatically when no token is present and
+[dev] remains useful for other Wrangler commands.)
 EOF
 }
 
@@ -250,8 +286,8 @@ output_lists_tunnel() {
 ensure_tunnel() {
   local list_output="" list_rc=0 create_output="" create_rc=0
 
-  info "Checking Cloudflare tunnels (npx --yes wrangler tunnel list; first run may download Wrangler)..."
-  if list_output="$(npx --yes wrangler tunnel list </dev/null 2>&1)"; then
+  info "Checking Cloudflare tunnels (wrangler tunnel list; first run may download Wrangler)..."
+  if list_output="$(run_wrangler tunnel list </dev/null 2>&1)"; then
     list_rc=0
   else
     list_rc=$?
@@ -271,8 +307,8 @@ ensure_tunnel() {
     return 0
   fi
 
-  info "Tunnel '${TUNNEL_NAME}' not found; creating it (npx --yes wrangler tunnel create ${TUNNEL_NAME})..."
-  if create_output="$(npx --yes wrangler tunnel create "$TUNNEL_NAME" </dev/null 2>&1)"; then
+  info "Tunnel '${TUNNEL_NAME}' not found; creating it (wrangler tunnel create ${TUNNEL_NAME})..."
+  if create_output="$(run_wrangler tunnel create "$TUNNEL_NAME" </dev/null 2>&1)"; then
     create_rc=0
   else
     create_rc=$?
@@ -363,12 +399,13 @@ wait_for_health() {
 start_tunnel() {
   local rc=0
 
-  info "Starting Cloudflare tunnel runner: npx --yes wrangler tunnel run ${TUNNEL_NAME}"
+  info "Starting Cloudflare tunnel runner: wrangler tunnel run ${TUNNEL_NAME}"
   set -m
   # stdin from /dev/null: Wrangler must never block on an interactive prompt in
   # the background (it fails fast instead, and the messages below explain how to
-  # log in / fetch cloudflared interactively first).
-  npx --yes wrangler tunnel run "$TUNNEL_NAME" </dev/null >"$TUNNEL_FIFO" 2>&1 &
+  # log in / fetch cloudflared interactively first). run_wrangler forwards the
+  # API token and account ID to this Wrangler subprocess only.
+  run_wrangler tunnel run "$TUNNEL_NAME" </dev/null >"$TUNNEL_FIFO" 2>&1 &
   TUNNEL_PID=$!
   set +m
 
@@ -381,7 +418,13 @@ start_tunnel() {
     rc=$?
     set -e
     err "Cloudflare tunnel runner exited immediately (exit ${rc}). See the [tunnel] output above."
-    printf '[dev] Hint: run "npx wrangler login" once interactively and test scripts/dev.sh in a terminal first;\n[dev] Wrangler may also ask to download cloudflared on first use (or install it / set CLOUDFLARED_PATH).\n' >&2
+    fail_hint="Hint: current Wrangler tunnel commands need CLOUDFLARE_API_TOKEN (Cloudflare Tunnel: Edit) plus CLOUDFLARE_ACCOUNT_ID (written by setup_cloudflare.py); `npx wrangler login` alone may be rejected. Test scripts/dev.sh interactively in a terminal first."
+    if [[ "$INSECURE" != "1" && -z "${WRANGLER_TOKEN:-}" ]]; then
+      printf '[dev] Hint: CLOUDFLARE_API_TOKEN was not set. Current Wrangler tunnel commands require an API token;\n' >&2
+      printf '[dev] OAuth `wrangler login` alone may be rejected. Export the token or add it to .env, then retry.\n' >&2
+    fi
+    printf '[dev] %s\n' "$fail_hint" >&2
+    printf '[dev] Wrangler may also ask to download cloudflared on first use (or install it / set CLOUDFLARED_PATH).\n' >&2
     exit 1
   fi
   return 0
@@ -514,10 +557,14 @@ source "$ENV_FILE"
 set +a
 
 # Deployment/control-plane credentials must never reach the MCP server process
-# (nor commands it spawns). Wrangler uses its interactive `npx wrangler login`
-# session instead; only scripts/setup_cloudflare.py reads CLOUDFLARE_API_TOKEN.
+# (nor commands it spawns). Wrangler tunnel commands need API-token auth, so keep
+# the token in NON-exported shell variables and forward it only inside
+# run_wrangler() for the tunnel subprocesses.
+unset WRANGLER_TOKEN WRANGLER_ACCOUNT_ID 2>/dev/null || true
+WRANGLER_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
+WRANGLER_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-}"
 unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL \
-  CLOUDFLARE_API_USER_SERVICE_KEY CF_API_TOKEN \
+  CLOUDFLARE_API_USER_SERVICE_KEY CF_API_TOKEN CLOUDFLARE_ACCOUNT_ID \
   CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET 2>/dev/null || true
 
 # UV_BIN may come from the environment (launchd plist) or .env; default to `uv`.
@@ -622,6 +669,16 @@ EOF
   if [[ "$CF_TEAM_DOMAIN" != https://* || "$CF_TEAM_DOMAIN" == */ || "$CF_TEAM_DOMAIN" =~ $SPACE_RE ]]; then
     err "CF_TEAM_DOMAIN='${CF_TEAM_DOMAIN}' must be an https:// URL with no trailing slash or whitespace (e.g. https://myteam.cloudflareaccess.com)."
     exit 1
+  fi
+
+  # Current Wrangler tunnel commands need API-token auth. Do not hard-fail so a
+  # future Wrangler that accepts `wrangler login` OAuth scopes still works; point
+  # out the missing values early and let ensure_tunnel() print the exact error.
+  if [[ -z "$WRANGLER_TOKEN" ]]; then
+    warn "CLOUDFLARE_API_TOKEN is not set. Current Wrangler tunnel commands require API-token auth (Account -> Cloudflare Tunnel -> Edit); if 'wrangler tunnel' rejects OAuth login, set it in .env or export it."
+  fi
+  if [[ -z "$WRANGLER_ACCOUNT_ID" ]]; then
+    warn "CLOUDFLARE_ACCOUNT_ID is not set. Run 'uv run python scripts/setup_cloudflare.py' to write the discovered account ID into .env (Wrangler needs it alongside the token)."
   fi
 fi
 
