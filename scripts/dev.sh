@@ -272,15 +272,35 @@ output_lists_tunnel() {
     return 0
   fi
 
-  # Default table:
-  #   ID                                   Name       Status    Created
-  #   f70ff985-a4ef-4643-bbbc-4a0ed4fc8415 my-app     healthy   2026-01-15T10:30:00Z
+  # Table output. Wrangler versions differ:
+  #   old:  ID                                   Name       Status    Created
+  #   new:  ┌──────────────┬──────────────────┬──────────┬────────────┬────────────┐
+  #         │ id           │ name             │ status   │ created_at │ tun_type   │
+  #         │ f70ff985-... │ my-app           │ inactive │ ...        │ cfd_tunnel │
+  # Strip ANSI escapes, tokenize on any non [A-Za-z0-9._-] separator (box
+  # drawing, pipes, whitespace, colons), and look for an exact token match
+  # immediately following a UUID token. This is independent of column headers
+  # and table styling.
   printf '%s\n' "$output" | awk -v want="$want" '
-    tolower($1) == "id" && tolower($2) == "name" { in_table = 1; next }
-    in_table && NF >= 2 && $2 == want { found = 1 }
-    $1 ~ /^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+$/ && $2 == want { found = 1 }
+    {
+      line = $0
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "", line)
+      n = split(line, tok, /[^A-Za-z0-9._-]+/)
+      seen_uuid = 0
+      for (i = 1; i <= n; i++) {
+        if (tok[i] ~ /^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+$/) {
+          seen_uuid = 1
+        } else if (seen_uuid && tok[i] == want) {
+          found = 1
+        }
+      }
+    }
     END { exit(found ? 0 : 1) }
   '
+}
+
+output_says_tunnel_exists() {
+  printf '%s' "$1" | grep -Eiq 'already have a tunnel with this name|code.{0,4}1013|409[[:space:]]*\{'
 }
 
 ensure_tunnel() {
@@ -316,6 +336,12 @@ ensure_tunnel() {
   printf '%s\n' "$create_output"
 
   if (( create_rc != 0 )); then
+    if output_says_tunnel_exists "$create_output"; then
+      # The API may reject create with 409 even when a just-created tunnel has
+      # not appeared in `tunnel list` yet (or a concurrent run created it).
+      info "Tunnel '${TUNNEL_NAME}' already exists in Cloudflare; continuing."
+      return 0
+    fi
     if output_looks_like_auth_error "$create_output"; then
       auth_error_hint
     fi
