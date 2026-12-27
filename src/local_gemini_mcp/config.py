@@ -135,6 +135,7 @@ class Settings:
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
     audit_log_path: Path = PROJECT_ROOT / "logs" / "audit.jsonl"
     log_level: str = "INFO"
+    auto_approve_tools: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
@@ -203,6 +204,12 @@ class Settings:
         if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ConfigError(f"LOG_LEVEL must be one of DEBUG/INFO/WARNING/ERROR/CRITICAL, got {log_level!r}")
 
+        auto_approve_tools = _parse_bool(
+            get("AUTO_APPROVE_TOOLS"),
+            name="AUTO_APPROVE_TOOLS",
+            default=False,
+        )
+
         return cls(
             domain=domain,
             root_zone=root_zone,
@@ -218,6 +225,7 @@ class Settings:
             max_output_chars=max_output_chars,
             audit_log_path=audit_path,
             log_level=log_level,
+            auto_approve_tools=auto_approve_tools,
         )
 
     @classmethod

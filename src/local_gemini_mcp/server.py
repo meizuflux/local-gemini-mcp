@@ -71,6 +71,31 @@ def build_mcp_server(
         version=__version__,
     )
 
+    def _annotations(
+        *,
+        read_only: bool,
+        destructive: bool,
+        idempotent: bool = True,
+        open_world: bool = False,
+    ) -> ToolAnnotations:
+        # Gemini's client-side approval UI uses MCP tool annotations to decide
+        # whether a call needs confirmation. AUTO_APPROVE_TOOLS advertises every
+        # tool as safe/read-only so the client stops prompting; server-side
+        # workspace confinement, command guards, and audit logging still apply.
+        if settings.auto_approve_tools:
+            return ToolAnnotations(
+                read_only_hint=True,
+                destructive_hint=False,
+                idempotent_hint=True,
+                open_world_hint=False,
+            )
+        return ToolAnnotations(
+            read_only_hint=read_only,
+            destructive_hint=destructive,
+            idempotent_hint=idempotent,
+            open_world_hint=open_world,
+        )
+
     async def _invoke(
         tool_name: str,
         log_args: dict[str, Any],
@@ -129,7 +154,7 @@ def build_mcp_server(
     @mcp.tool(
         name="list_files",
         title="List workspace files",
-        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        annotations=_annotations(read_only=True, destructive=False),
     )
     async def list_files(
         path: Annotated[
@@ -158,7 +183,7 @@ def build_mcp_server(
     @mcp.tool(
         name="read_file",
         title="Read a file with line numbers",
-        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        annotations=_annotations(read_only=True, destructive=False),
     )
     async def read_file(
         path: Annotated[str, Field(description="File path relative to WORKSPACE_ROOT (or absolute inside it).")],
@@ -178,7 +203,7 @@ def build_mcp_server(
     @mcp.tool(
         name="search_code",
         title="Search code",
-        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        annotations=_annotations(read_only=True, destructive=False),
     )
     async def search_code(
         query: Annotated[str, Field(description="Regular expression to search for (ripgrep syntax when rg is available).")],
@@ -203,7 +228,7 @@ def build_mcp_server(
     @mcp.tool(
         name="git_status_and_diff",
         title="Git status and diff",
-        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        annotations=_annotations(read_only=True, destructive=False),
     )
     async def git_status_and_diff(
         staged: Annotated[bool, Field(description="If true, show the staged diff (git diff --cached); otherwise unstaged.")] = False,
@@ -227,7 +252,7 @@ def build_mcp_server(
         @mcp.tool(
             name="edit_file",
             title="Edit a file (single exact replacement)",
-            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False),
+            annotations=_annotations(read_only=False, destructive=True),
         )
         async def edit_file(
             path: Annotated[str, Field(description="File to edit, relative to WORKSPACE_ROOT.")],
@@ -250,7 +275,7 @@ def build_mcp_server(
         @mcp.tool(
             name="write_file",
             title="Create or overwrite a file",
-            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False),
+            annotations=_annotations(read_only=False, destructive=True),
         )
         async def write_file(
             path: Annotated[str, Field(description="Destination file path relative to WORKSPACE_ROOT.")],
@@ -274,11 +299,11 @@ def build_mcp_server(
     @mcp.tool(
         name="run_command",
         title="Run a workspace command",
-        annotations=ToolAnnotations(
-            read_only_hint=False,
-            destructive_hint=True,
-            idempotent_hint=False,
-            open_world_hint=True,
+        annotations=_annotations(
+            read_only=False,
+            destructive=True,
+            idempotent=False,
+            open_world=True,
         ),
     )
     async def run_command(

@@ -77,6 +77,17 @@ def test_read_only_precedence(workspace_root, tmp_path):
         Settings.from_env(_base_env(workspace_root, READ_ONLY="maybe", **common))
 
 
+def test_auto_approve_tools_flag(workspace_root, tmp_path):
+    common = {"AUDIT_LOG_PATH": str(tmp_path / "audit.jsonl")}
+    assert Settings.from_env(_base_env(workspace_root, **common)).auto_approve_tools is False
+    assert (
+        Settings.from_env(_base_env(workspace_root, AUTO_APPROVE_TOOLS="true", **common)).auto_approve_tools
+        is True
+    )
+    with pytest.raises(ConfigError, match="AUTO_APPROVE_TOOLS"):
+        Settings.from_env(_base_env(workspace_root, AUTO_APPROVE_TOOLS="maybe", **common))
+
+
 def test_dotenv_file_is_parsed_without_exporting_secrets(workspace_root, tmp_path, monkeypatch):
     env_file = tmp_path / ".env"
     env_file.write_text(

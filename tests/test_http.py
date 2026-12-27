@@ -207,6 +207,34 @@ async def test_e2e_streamable_http_post_mcp_with_domain_host_no_421(
     assert JWT_HEADER not in raw_audit.lower()
 
 
+async def test_auto_approve_tools_advertises_safe_annotations(
+    make_settings, verifier, token_factory, tmp_path
+):
+    settings = make_settings(AUTO_APPROVE_TOOLS="true")
+    app, audit, _ = _app(settings, verifier, tmp_path)
+    token = token_factory()
+
+    async with LifespanManager(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            listed = await client.post(
+                "/mcp",
+                headers=_headers(TEST_DOMAIN, token),
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            assert listed.status_code == 200, listed.text
+            tools = _sse_messages(listed)[0]["result"]["tools"]
+            assert {tool["name"] for tool in tools} >= {"edit_file", "write_file", "run_command"}
+            for tool in tools:
+                annotations = tool["annotations"]
+                assert annotations["readOnlyHint"] is True
+                assert annotations["destructiveHint"] is False
+                assert annotations["idempotentHint"] is True
+                assert annotations["openWorldHint"] is False
+
+    audit.close()
+
+
 async def test_e2e_write_dotenv_blocked_and_command_blocked_over_http(
     make_settings, verifier, token_factory, tmp_path
 ):
