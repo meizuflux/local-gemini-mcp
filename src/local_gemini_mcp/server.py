@@ -30,6 +30,8 @@ BIND_HOST = "127.0.0.1"
 MCP_PATH = "/mcp"
 HEALTH_PATH = "/healthz"
 MAX_BATCH_CALLS = 25
+BATCH_TIMEOUT_DEFAULT_SEC = 60
+BATCH_TIMEOUT_CAP_SEC = 90
 
 
 def build_allowed_hosts(settings: Settings) -> list[str]:
@@ -502,6 +504,15 @@ def build_mcp_server(
                 )
             ),
         ],
+        timeout_sec: Annotated[
+            int,
+            Field(
+                description=(
+                    "Overall batch deadline in seconds (1-90; default 60). Calls not started before "
+                    "the deadline are returned as 'not run' so they can be submitted again."
+                )
+            ),
+        ] = BATCH_TIMEOUT_DEFAULT_SEC,
     ) -> str:
         """Run several workspace tool calls in one request. Calls execute in order; errors are reported per item."""
         if not calls:
@@ -511,14 +522,31 @@ def build_mcp_server(
                 f"Too many calls in one batch ({len(calls)}; max {MAX_BATCH_CALLS}). "
                 "Split the work into smaller batches."
             )
+        if isinstance(timeout_sec, bool):
+            raise ToolError("timeout_sec must be an integer between 1 and 90.")
+        try:
+            batch_timeout = int(timeout_sec)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("timeout_sec must be an integer between 1 and 90.") from exc
+        if batch_timeout < 1:
+            raise ToolError("timeout_sec must be at least 1 second.")
+        batch_timeout = min(batch_timeout, BATCH_TIMEOUT_CAP_SEC)
 
+        deadline = time.monotonic() + batch_timeout
         sections: list[str] = []
         ok_count = 0
         error_count = 0
+        not_run: list[str] = []
+
         for index, call in enumerate(calls, 1):
             name = call.tool.strip()
             args = dict(call.args)
             handler = tool_handlers.get(name)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                not_run.extend(f"[{i}] {c.tool.strip() or '(empty)'}" for i, c in enumerate(calls[index - 1 :], index))
+                break
 
             def _batch_error(message: str) -> None:
                 nonlocal error_count
@@ -539,6 +567,16 @@ def build_mcp_server(
             if handler is None:
                 _batch_error(f"Unknown or unavailable tool {name!r}.")
                 continue
+
+            # Keep a single run_command from outliving the batch deadline.
+            if name == "run_command":
+                raw_timeout = args.get("timeout_sec", 30)
+                if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+                    requested = int(raw_timeout)
+                    remaining_int = max(1, int(remaining))
+                    if requested >= 1 and requested > remaining_int:
+                        args["timeout_sec"] = remaining_int
+
             try:
                 result = await handler(**args)
             except ToolError as exc:
@@ -552,7 +590,14 @@ def build_mcp_server(
             ok_count += 1
             sections.append(f"## [{index}] {name} — ok\n{result}")
 
-        header = f"batch: {len(calls)} call(s) ({ok_count} ok, {error_count} error)"
+        counts = f"{ok_count} ok, {error_count} error"
+        if not_run:
+            counts += f", {len(not_run)} not run"
+        header = f"batch: {len(calls)} call(s) ({counts})"
+        if not_run:
+            sections.append(
+                f"## not run (batch deadline of {batch_timeout}s reached)\n" + "\n".join(not_run)
+            )
         return truncate_output("\n\n".join([header, *sections]), workspace.max_output_chars)
 
     # Unauthenticated local readiness endpoint (still behind Cloudflare Access at the edge).

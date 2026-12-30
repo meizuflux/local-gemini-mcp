@@ -631,6 +631,40 @@ def test_batch_run_executes_in_order_reports_errors_and_audits(make_settings, wo
     too_many = [{"tool": "list_files", "args": {}} for _ in range(26)]
     with pytest.raises(ToolError, match="Too many calls"):
         asyncio.run(mcp.call_tool("batch_run", {"calls": too_many}))
+    with pytest.raises(ToolError, match="timeout_sec"):
+        asyncio.run(mcp.call_tool("batch_run", {"calls": [{"tool": "list_files", "args": {}}], "timeout_sec": 0}))
+
+
+def test_batch_run_deadline_clamps_run_command_and_skips_remaining(make_settings, workspace_root, tmp_path):
+    audit_path = tmp_path / "logs" / "batch-deadline.jsonl"
+    settings = make_settings(AUDIT_LOG_PATH=str(audit_path))
+    audit = AuditLogger(audit_path, mirror_to_stderr=False)
+    mcp = build_mcp_server(settings, audit=audit)
+
+    result = asyncio.run(
+        mcp.call_tool(
+            "batch_run",
+            {
+                "calls": [
+                    {"tool": "run_command", "args": {"command": "sleep 3; echo late", "timeout_sec": 30}},
+                    {"tool": "write_file", "args": {"path": "should-not-exist.txt", "content": "x"}},
+                ],
+                "timeout_sec": 1,
+            },
+        )
+    )
+    text = result if isinstance(result, str) else str(result)
+    assert "batch: 2 call(s) (1 ok, 0 error, 1 not run)" in text
+    assert "timed_out: true" in text
+    assert "not run (batch deadline of 1s reached)" in text
+    assert "[2] write_file" in text
+    assert not (workspace_root / "should-not-exist.txt").exists()
+
+    audit.close()
+    records = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert [r["tool"] for r in records] == ["run_command"]
+    assert records[0]["status"] == "nonzero_exit"
+    assert records[0]["args"]["timeout_sec"] == 1
 
 
 def test_multi_edit_atomic_cross_file_and_noop(make_settings, workspace_root):

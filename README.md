@@ -123,11 +123,11 @@ Twelve tools are registered. `edit_file`, `multi_edit`, `move_file`, `delete_fil
 | `delete_file` | Delete a regular file (directories refused). |
 | `write_file` | Create or overwrite a file. |
 | `run_command` | Run a shell command in the workspace (timeout max 120 s). |
-| `batch_run` | Run up to 25 existing tool calls in one request (sequentially; per-call errors reported). |
+| `batch_run` | Run up to 25 existing tool calls in one request (sequentially; default 60s deadline, max 90s; per-call errors reported). |
 
 All paths and `cwd` values are confined to `WORKSPACE_ROOT`. Sensitive files like `.env`, keys, and `.ssh` are blocked.
 
-`batch_run` takes `calls: [{tool, args}, ...]` and executes them in order, which is useful for reducing Gemini's tool-call count. Each sub-call goes through the same workspace, read-only, command-safety, and audit rules as a direct call; the combined output is capped by `MAX_OUTPUT_CHARS`.
+`batch_run` takes `calls: [{tool, args}, ...]` and executes them in order, which is useful for reducing Gemini's tool-call count. Each sub-call goes through the same workspace, read-only, command-safety, and audit rules as a direct call; the combined output is capped by `MAX_OUTPUT_CHARS`. Batches have an overall `timeout_sec` deadline (default 60, capped at 90); calls not started before the deadline are returned as `not run`, and `run_command` timeouts inside a batch are clamped to the remaining deadline.
 
 By default, mutating tools are marked destructive. With `AUTO_APPROVE_TOOLS=true`, every tool advertises read-only/non-destructive MCP annotations so Gemini stops asking for approval. This only changes client hints; server-side restrictions still apply.
 
