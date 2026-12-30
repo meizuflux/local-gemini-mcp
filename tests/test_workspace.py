@@ -451,8 +451,16 @@ def test_read_only_mode_enforced_in_engine_and_tool_list(make_settings, workspac
     audit = AuditLogger(audit_path, mirror_to_stderr=False)
     mcp = build_mcp_server(read_only_settings, audit=audit)
     names = [tool.name for tool in asyncio.run(mcp.list_tools())]
-    assert names == ["list_files", "read_file", "search_code", "git_status_and_diff", "run_command"]
-    assert "edit_file" not in names and "write_file" not in names
+    assert names == [
+        "list_files",
+        "read_file",
+        "search_code",
+        "find_files",
+        "git_status_and_diff",
+        "run_command",
+        "batch_run",
+    ]
+    assert not {"edit_file", "write_file", "multi_edit", "move_file", "delete_file"} & set(names)
 
     async def call_missing():
         with pytest.raises(ToolError):
@@ -549,3 +557,218 @@ def test_audit_sanitizer_redacts_jwts_and_credentials():
         assert leaked not in rendered
     assert "[REDACTED" in safe["command"]
     assert "[REDACTED]@example.com" in safe["query"] or "postgres://[REDACTED]@example.com/db" in safe["query"]
+
+    nested = sanitize_args(
+        {
+            "calls": [
+                {"tool": "write_file", "args": {"path": "a.txt", "content": "SECRET_BODY"}},
+                {"tool": "read_file", "args": {"path": "a.txt", "token": "tok-123"}},
+            ]
+        }
+    )
+    nested_rendered = json.dumps(nested)
+    assert "SECRET_BODY" not in nested_rendered
+    assert "tok-123" not in nested_rendered
+    assert nested["calls"][0]["args"]["content"] == "<redacted: 11 chars>"
+    assert nested["calls"][1]["args"]["token"] == "<redacted>"
+
+
+def test_batch_run_executes_in_order_reports_errors_and_audits(make_settings, workspace_root, tmp_path):
+    (workspace_root / "one.txt").write_text("alpha\n")
+    (workspace_root / "two.txt").write_text("beta\n")
+    audit_path = tmp_path / "logs" / "batch-audit.jsonl"
+    settings = make_settings(AUDIT_LOG_PATH=str(audit_path))
+    audit = AuditLogger(audit_path, mirror_to_stderr=False)
+    mcp = build_mcp_server(settings, audit=audit)
+
+    result = asyncio.run(
+        mcp.call_tool(
+            "batch_run",
+            {
+                "calls": [
+                    {"tool": "read_file", "args": {"path": "one.txt"}},
+                    {"tool": "write_file", "args": {"path": "three.txt", "content": "gamma\n"}},
+                    {"tool": "multi_edit", "args": {"edits": [{"path": "two.txt", "old_text": "beta", "new_text": "BETA"}]}},
+                    {"tool": "find_files", "args": {"pattern": "*.txt"}},
+                    {"tool": "read_file", "args": {"path": "missing.txt"}},
+                    {"tool": "run_command", "args": {"command": "cat three.txt"}},
+                    {"tool": "batch_run", "args": {"calls": []}},
+                    {"tool": "nope", "args": {}},
+                ]
+            },
+        )
+    )
+    text = result if isinstance(result, str) else str(result)
+    assert "batch: 8 call(s) (5 ok, 3 error)" in text
+    assert "one.txt: 1 lines total" in text
+    assert "Wrote three.txt" in text
+    assert "Edited 1 file(s) with 1 replacement(s)" in text
+    assert "File not found" in text
+    assert "gamma" in text
+    assert (workspace_root / "two.txt").read_text() == "BETA\n"
+    assert "batch_run cannot be nested" in text
+    assert "Unknown or unavailable tool 'nope'" in text
+    assert (workspace_root / "three.txt").read_text() == "gamma\n"
+
+    audit.close()
+    records = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert [r["tool"] for r in records] == [
+        "read_file",
+        "write_file",
+        "multi_edit",
+        "find_files",
+        "read_file",
+        "run_command",
+        "batch_run",
+        "nope",
+    ]
+    assert records[4]["status"] == "error"
+    assert records[5]["exit_code"] == 0
+
+    # Empty and oversized batches are rejected at the tool boundary.
+    with pytest.raises(ToolError, match="at least one"):
+        asyncio.run(mcp.call_tool("batch_run", {"calls": []}))
+    too_many = [{"tool": "list_files", "args": {}} for _ in range(26)]
+    with pytest.raises(ToolError, match="Too many calls"):
+        asyncio.run(mcp.call_tool("batch_run", {"calls": too_many}))
+
+
+def test_multi_edit_atomic_cross_file_and_noop(make_settings, workspace_root):
+    a = workspace_root / "a.py"
+    b = workspace_root / "b.py"
+    a.write_text("one\ntwo\nthree\n")
+    b.write_text("alpha\nalpha\n")
+    tools = WorkspaceTools(make_settings())
+
+    # All edits validate before any file is written: a later failure leaves a.py untouched.
+    with pytest.raises(ToolError, match="matches 2 times"):
+        tools.multi_edit(
+            [
+                {"path": "a.py", "old_text": "one", "new_text": "ONE"},
+                {"path": "b.py", "old_text": "alpha", "new_text": "ALPHA"},
+            ]
+        )
+    assert a.read_text() == "one\ntwo\nthree\n"
+    assert b.read_text() == "alpha\nalpha\n"
+
+    with pytest.raises(ToolError, match="not found"):
+        tools.multi_edit(
+            [
+                {"path": "a.py", "old_text": "two", "new_text": "TWO"},
+                {"path": "b.py", "old_text": "missing", "new_text": "x"},
+            ]
+        )
+    assert a.read_text() == "one\ntwo\nthree\n"
+
+    result = tools.multi_edit(
+        [
+            {"path": "a.py", "old_text": "one", "new_text": "ONE"},
+            {"path": "a.py", "old_text": "three", "new_text": "THREE"},
+            {"path": "b.py", "old_text": "alpha\nalpha", "new_text": "beta"},
+        ]
+    )
+    assert "Edited 2 file(s) with 3 replacement(s)" in result
+    assert a.read_text() == "ONE\ntwo\nTHREE\n"
+    assert b.read_text() == "beta\n"
+    assert not list(workspace_root.glob(".*.tmp"))
+
+    noop = tools.multi_edit([{"path": "a.py", "old_text": "two", "new_text": "two"}])
+    assert "No changes made" in noop
+    with pytest.raises(ToolError, match="non-empty"):
+        tools.multi_edit([])
+    with pytest.raises(ToolError, match="old_text must be a non-empty"):
+        tools.multi_edit([{"path": "a.py", "old_text": "", "new_text": "x"}])
+    with pytest.raises(ToolError, match="sensitive-file policy"):
+        tools.multi_edit([{"path": ".env", "old_text": "x", "new_text": "y"}])
+
+
+def test_move_and_delete_file_policy(make_settings, workspace_root):
+    src = workspace_root / "src.txt"
+    dest = workspace_root / "nested" / "dest.txt"
+    src.write_text("content\n")
+    (workspace_root / ".env").write_text("SECRET=1\n")
+    tools = WorkspaceTools(make_settings())
+
+    with pytest.raises(ToolError, match="Parent directory does not exist"):
+        tools.move_file("src.txt", "nested/dest.txt")
+    moved = tools.move_file("src.txt", "nested/dest.txt", create_dirs=True)
+    assert "Moved src.txt -> nested/dest.txt" in moved
+    assert not src.exists()
+    assert dest.read_text() == "content\n"
+
+    other = workspace_root / "other.txt"
+    other.write_text("other\n")
+    with pytest.raises(ToolError, match="already exists"):
+        tools.move_file("other.txt", "nested/dest.txt")
+    assert other.read_text() == "other\n"
+    tools.move_file("other.txt", "nested/dest.txt", overwrite=True)
+    assert dest.read_text() == "other\n"
+    assert not other.exists()
+
+    (workspace_root / "dir").mkdir()
+    with pytest.raises(ToolError, match="not directories"):
+        tools.move_file("dir", "dir2")
+    with pytest.raises(ToolError, match="sensitive-file policy"):
+        tools.move_file(".env", "moved.env")
+    with pytest.raises(ToolError, match="outside WORKSPACE_ROOT"):
+        tools.move_file("nested/dest.txt", "../escape.txt")
+
+    deleted = tools.delete_file("nested/dest.txt")
+    assert "Deleted nested/dest.txt" in deleted
+    assert not dest.exists()
+    with pytest.raises(ToolError, match="not found"):
+        tools.delete_file("nested/dest.txt")
+    with pytest.raises(ToolError, match="is a directory"):
+        tools.delete_file("dir")
+    with pytest.raises(ToolError, match="sensitive-file policy"):
+        tools.delete_file(".env")
+    with pytest.raises(ToolError, match="outside WORKSPACE_ROOT"):
+        tools.delete_file("../escape.txt")
+    assert (workspace_root / ".env").exists()
+
+    ro = WorkspaceTools(make_settings(READ_ONLY_DEFAULT="true"))
+    with pytest.raises(ToolError, match="read-only mode"):
+        ro.move_file("dir", "dir2")
+    with pytest.raises(ToolError, match="read-only mode"):
+        ro.delete_file("nested/dest.txt")
+    with pytest.raises(ToolError, match="read-only mode"):
+        ro.multi_edit([{"path": "x", "old_text": "a", "new_text": "b"}])
+
+
+def test_find_files_globs_gitignore_hidden_and_limits(make_settings, workspace_root):
+    (workspace_root / "a.py").write_text("x\n")
+    (workspace_root / "readme.md").write_text("x\n")
+    (workspace_root / "ignored.log").write_text("x\n")
+    (workspace_root / ".gitignore").write_text("*.log\n")
+    (workspace_root / ".env").write_text("SECRET=1\n")
+    (workspace_root / ".hidden.py").write_text("x\n")
+    (workspace_root / "sub").mkdir()
+    (workspace_root / "sub" / "b.py").write_text("x\n")
+    (workspace_root / "sub" / "deep").mkdir()
+    (workspace_root / "sub" / "deep" / "c.ts").write_text("x\n")
+    tools = WorkspaceTools(make_settings())
+
+    py = tools.find_files("*.py").splitlines()
+    assert py == ["a.py", "sub/b.py"]
+    assert tools.find_files("**/*.py").splitlines() == ["a.py", "sub/b.py"]
+    assert tools.find_files("*.ts").splitlines() == ["sub/deep/c.ts"]
+    assert tools.find_files("sub/*.py").splitlines() == ["sub/b.py"]
+    assert tools.find_files("*.py", path="sub").splitlines() == ["sub/b.py"]
+    assert tools.find_files("*.py", include_hidden=True).splitlines() == [".hidden.py", "a.py", "sub/b.py"]
+    assert "ignored.log" not in tools.find_files("*.log")
+    assert ".env" not in tools.find_files("*")
+    assert "no files matched" in tools.find_files("*.rs")
+    assert tools.find_files("a.py", path="a.py") == "a.py"
+    assert "no files matched" in tools.find_files("a.py", path="sub/b.py")
+
+    limited = tools.find_files("*.py", max_results=1)
+    assert limited.splitlines()[0] == "a.py"
+    assert "results limited to max_results=1" in limited
+    with pytest.raises(ToolError, match="non-empty"):
+        tools.find_files("")
+    with pytest.raises(ToolError, match="max_results"):
+        tools.find_files("*.py", max_results=0)
+    with pytest.raises(ToolError, match="not found"):
+        tools.find_files("*.py", path="missing")
+    with pytest.raises(ToolError, match="sensitive-file policy"):
+        tools.find_files("*", path=".env")

@@ -92,7 +92,7 @@ Edit `.env` (gitignored). `.env.example` is the template.
 | `CLOUDFLARE_API_TOKEN` | secret | Scoped Cloudflare API token. Never commit it. |
 | `TUNNEL_NAME` | `local-gemini-mcp` | Cloudflare Tunnel name. |
 | `LOCAL_PORT` | `9000` | Local loopback port. |
-| `READ_ONLY` / `READ_ONLY_DEFAULT` | `false` | Hide and refuse `edit_file` and `write_file`. `run_command` is still available. |
+| `READ_ONLY` / `READ_ONLY_DEFAULT` | `false` | Hide and refuse `edit_file`, `multi_edit`, `move_file`, and `delete_file`. `run_command` is still available. |
 | `AUTO_APPROVE_TOOLS` | `false` | Advertise all tools as safe so Gemini stops prompting for approval. |
 | `DENY_GLOBS` | empty | Extra comma-separated file patterns to block. Built-in patterns always apply. |
 | `ALLOWED_CMD_PREFIXES` | empty | Optional comma-separated command allowlist, e.g. `"git,uv run pytest,ls"`. |
@@ -108,19 +108,26 @@ uv run python scripts/setup_cloudflare.py
 
 ## MCP tools
 
-Seven tools are registered. `edit_file` and `write_file` are hidden in read-only mode.
+Twelve tools are registered. `edit_file`, `multi_edit`, `move_file`, `delete_file`, and `write_file` are hidden in read-only mode.
 
 | Tool | What it does |
 |---|---|
 | `list_files` | List files in the workspace. Respects `.gitignore` and deny patterns. |
 | `read_file` | Read a text file with line numbers (max 500 lines per call). |
 | `search_code` | Search file contents with a regex (max 200 results). |
+| `find_files` | Find files by glob pattern (e.g. `**/*.py`), respecting `.gitignore` and deny patterns. |
 | `git_status_and_diff` | Show git status and a bounded diff. |
 | `edit_file` | Replace exactly one occurrence of text in a file. |
+| `multi_edit` | Apply multiple exact replacements across files atomically (validates all before writing). |
+| `move_file` | Move or rename a file; refuses overwrite unless `overwrite=true`. |
+| `delete_file` | Delete a regular file (directories refused). |
 | `write_file` | Create or overwrite a file. |
 | `run_command` | Run a shell command in the workspace (timeout max 120 s). |
+| `batch_run` | Run up to 25 existing tool calls in one request (sequentially; per-call errors reported). |
 
 All paths and `cwd` values are confined to `WORKSPACE_ROOT`. Sensitive files like `.env`, keys, and `.ssh` are blocked.
+
+`batch_run` takes `calls: [{tool, args}, ...]` and executes them in order, which is useful for reducing Gemini's tool-call count. Each sub-call goes through the same workspace, read-only, command-safety, and audit rules as a direct call; the combined output is capped by `MAX_OUTPUT_CHARS`.
 
 By default, mutating tools are marked destructive. With `AUTO_APPROVE_TOOLS=true`, every tool advertises read-only/non-destructive MCP annotations so Gemini stops asking for approval. This only changes client hints; server-side restrictions still apply.
 
@@ -139,7 +146,7 @@ What is protected:
 Important limitations:
 
 - **`run_command` is not a sandbox.** It runs as your macOS user and can reach the network or files your user can access. Use `ALLOWED_CMD_PREFIXES` and a low-privilege user for stronger isolation.
-- **Read-only mode is not a hard lock.** It only hides `edit_file` and `write_file`; `run_command` can still modify files.
+- **Read-only mode is not a hard lock.** It only hides `edit_file`, `multi_edit`, `move_file`, `delete_file`, and `write_file`; `run_command` can still modify files.
 - **`AUTO_APPROVE_TOOLS` removes the client-side approval prompt.** Enable it only if you trust Gemini with the workspace.
 - **Do not put secrets in the workspace.** Deny patterns are name-based, not content scanning.
 - **Prompt injection is possible.** Gemini reads repository content and can be influenced by it.

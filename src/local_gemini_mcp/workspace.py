@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pathspec import PathSpec
@@ -28,6 +28,8 @@ MAX_EDIT_BYTES = 5 * 1024 * 1024
 MAX_SEARCH_LINE_CHARS = 500
 MAX_LIST_FILES_HARD = 5000
 MAX_RAW_SEARCH_LINES = 50_000
+MAX_FIND_RESULTS = 200
+MAX_MULTI_EDITS = 100
 
 
 @dataclass
@@ -564,6 +566,91 @@ class WorkspaceTools:
                 break
         return results[:max_results], limited
 
+    # -- find_files ---------------------------------------------------------
+    @staticmethod
+    def _glob_matches(pattern: str, rel_root: str, rel_target: str, name: str) -> bool:
+        def _match(candidate: str) -> bool:
+            patterns = [pattern]
+            if pattern.startswith("**/"):
+                # Globstar leading **/ also matches zero directories.
+                patterns.append(pattern[3:])
+            for candidate_pattern in patterns:
+                if fnmatch.fnmatchcase(candidate, candidate_pattern):
+                    return True
+                try:
+                    if PurePosixPath(candidate).match(candidate_pattern):
+                        return True
+                except ValueError:
+                    continue
+            return False
+
+        if _match(rel_root) or _match(rel_target):
+            return True
+        return "/" not in pattern and fnmatch.fnmatchcase(name, pattern)
+
+    def find_files(
+        self,
+        pattern: str,
+        path: str = ".",
+        include_hidden: bool = False,
+        max_results: int = 50,
+    ) -> str:
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ToolError("pattern must be a non-empty glob string.")
+        pattern = pattern.strip()
+        if "\x00" in pattern:
+            raise ToolError("pattern must not contain NUL bytes.")
+        try:
+            limit = int(max_results)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("max_results must be an integer >= 1.") from exc
+        if limit < 1:
+            raise ToolError("max_results must be >= 1.")
+        limit = min(limit, MAX_FIND_RESULTS)
+
+        target = self._resolve(path)
+        if not target.exists():
+            raise ToolError(f"Search path not found: {path!r}")
+        if not (target.is_file() or target.is_dir()):
+            raise ToolError(f"Search path must be a file or directory: {path!r}")
+
+        if target.is_file():
+            rel_root = self._rel(target)
+            if self._glob_matches(pattern, rel_root, target.name, target.name):
+                return rel_root
+            return f"(no files matched {pattern!r})"
+
+        matches: list[str] = []
+        limited = False
+        for item in _walk_files(
+            target,
+            workspace_root=self.root,
+            policy=self.policy,
+            include_hidden=bool(include_hidden),
+            max_depth=None,
+        ):
+            try:
+                rel_target = item.abs_path.relative_to(target).as_posix()
+            except ValueError:
+                rel_target = item.rel
+            if not self._glob_matches(pattern, item.rel, rel_target, item.abs_path.name):
+                continue
+            matches.append(item.rel)
+            if len(matches) > limit:
+                limited = True
+                break
+
+        matches = sorted(dict.fromkeys(matches))[:limit]
+        if not matches:
+            return f"(no files matched {pattern!r})"
+        output = "\n".join(matches)
+        if limited:
+            output += (
+                f"\n\n[results limited to max_results={limit}; narrow the pattern/path or raise max_results "
+                f"(cap {MAX_FIND_RESULTS})]"
+            )
+        return truncate_output(output, self.max_output_chars)
+
     # -- git_status_and_diff ------------------------------------------------
     def git_status_and_diff(self, staged: bool = False, path: str | None = None) -> str:
         if shutil.which("git") is None:
@@ -678,6 +765,200 @@ class WorkspaceTools:
         updated = original.replace(old_text, new_text, 1)
         self._atomic_write(resolved, updated, preserve_mode=True)
         return f"Edited {rel}: replaced 1 occurrence."
+
+    # -- multi_edit ---------------------------------------------------------
+    def multi_edit(self, edits: Sequence[dict[str, Any]]) -> str:
+        self._require_writable_mode()
+        if not isinstance(edits, (list, tuple)) or not edits:
+            raise ToolError("edits must be a non-empty list of edit objects.")
+        if len(edits) > MAX_MULTI_EDITS:
+            raise ToolError(
+                f"Too many edits in one call ({len(edits)}; max {MAX_MULTI_EDITS}). "
+                "Split the work into smaller batches."
+            )
+
+        originals: dict[Path, str] = {}
+        contents: dict[Path, str] = {}
+        rels: dict[Path, str] = {}
+        counts: dict[Path, int] = {}
+
+        for index, edit in enumerate(edits, 1):
+            if not isinstance(edit, dict):
+                raise ToolError(f"edit {index} must be an object with path, old_text, and new_text.")
+            path = edit.get("path")
+            old_text = edit.get("old_text")
+            new_text = edit.get("new_text")
+            if not isinstance(path, str) or path == "":
+                raise ToolError(f"edit {index}: path must be a non-empty string.")
+            if not isinstance(old_text, str) or old_text == "":
+                raise ToolError(f"edit {index}: old_text must be a non-empty string.")
+            if not isinstance(new_text, str):
+                raise ToolError(f"edit {index}: new_text must be a string.")
+
+            resolved = self._require_readable_file(path)
+            rel = self._rel(resolved)
+            if resolved not in contents:
+                try:
+                    size = resolved.stat().st_size
+                except OSError as exc:
+                    raise ToolError(f"Could not stat {rel!r}: {exc}") from exc
+                if size > MAX_EDIT_BYTES:
+                    raise ToolError(
+                        f"File {rel!r} is too large to edit safely ({size:,} bytes; limit {MAX_EDIT_BYTES:,})."
+                    )
+                try:
+                    with open(resolved, "r", encoding="utf-8", newline="") as handle:
+                        original = handle.read()
+                except UnicodeDecodeError as exc:
+                    raise ToolError(f"File {rel!r} is not valid UTF-8 text and cannot be edited.") from exc
+                except OSError as exc:
+                    raise ToolError(f"Could not read {rel!r}: {exc}") from exc
+                originals[resolved] = original
+                contents[resolved] = original
+                rels[resolved] = rel
+                counts[resolved] = 0
+
+            current = contents[resolved]
+            occurrences = current.count(old_text)
+            if occurrences == 0:
+                raise ToolError(
+                    f"edit {index} ({rel}): old_text was not found; no changes made. "
+                    "Re-read the file and copy the exact text."
+                )
+            if occurrences > 1:
+                raise ToolError(
+                    f"edit {index} ({rel}): old_text matches {occurrences} times; refusing ambiguous edit. "
+                    "Include more surrounding context so old_text matches exactly once."
+                )
+            if old_text == new_text:
+                continue
+            contents[resolved] = current.replace(old_text, new_text, 1)
+            counts[resolved] += 1
+
+        changed = {path: content for path, content in contents.items() if content != originals[path]}
+        if not changed:
+            return "No changes made: all edits were no-ops."
+
+        self._atomic_write_many(changed)
+        total = sum(counts[path] for path in changed)
+        summary = [f"Edited {len(changed)} file(s) with {total} replacement(s):"]
+        for path in changed:
+            summary.append(f"- {rels[path]}: {counts[path]}")
+        return "\n".join(summary)
+
+    def _atomic_write_many(self, changes: dict[Path, str]) -> None:
+        staged: list[tuple[Path, Path]] = []
+        try:
+            for resolved, content in changes.items():
+                parent = resolved.parent
+                mode: int | None = None
+                if resolved.exists():
+                    try:
+                        mode = stat.S_IMODE(resolved.stat().st_mode)
+                    except OSError:
+                        mode = None
+                if mode is None:
+                    current_umask = os.umask(0)
+                    os.umask(current_umask)
+                    mode = 0o666 & ~current_umask
+                try:
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=f".{resolved.name}.", suffix=".tmp", dir=str(parent)
+                    )
+                    staged.append((Path(tmp_name), resolved))
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                        handle.write(content)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(tmp_name, mode)
+                except UnicodeEncodeError as exc:
+                    raise ToolError("Content is not valid UTF-8 text.") from exc
+                except OSError as exc:
+                    raise ToolError(f"Could not stage write for {self._rel(resolved)!r}: {exc}") from exc
+
+            for tmp_path, resolved in staged:
+                try:
+                    os.replace(tmp_path, resolved)
+                except OSError as exc:
+                    raise ToolError(f"Could not write {self._rel(resolved)!r}: {exc}") from exc
+        finally:
+            for tmp_path, _resolved in staged:
+                if tmp_path.exists():
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+    # -- move_file / delete_file -------------------------------------------
+    def move_file(
+        self,
+        path: str,
+        destination: str,
+        overwrite: bool = False,
+        create_dirs: bool = False,
+    ) -> str:
+        self._require_writable_mode()
+        src = self._resolve(path, allow_root=False)
+        if not src.exists():
+            raise ToolError(f"Source not found: {path!r}")
+        if src.is_dir():
+            raise ToolError("move_file only moves regular files, not directories.")
+        if not src.is_file():
+            raise ToolError(f"Source is not a regular file: {path!r}")
+
+        dest = self._resolve(destination, allow_root=False)
+        if dest == src:
+            return f"No changes made: source and destination are the same ({self._rel(src)})."
+        if dest.exists():
+            if dest.is_dir():
+                raise ToolError(f"Destination is a directory: {destination!r}")
+            if not overwrite:
+                raise ToolError(
+                    f"Destination already exists: {destination!r}; pass overwrite=true to replace it."
+                )
+        parent = dest.parent
+        if not parent.exists():
+            if not create_dirs:
+                raise ToolError(
+                    f"Parent directory does not exist for {destination!r}; pass create_dirs=true to create it."
+                )
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ToolError(f"Could not create parent directory for {destination!r}: {exc}") from exc
+            try:
+                parent_resolved = parent.resolve(strict=True)
+            except OSError as exc:
+                raise ToolError(f"Could not resolve parent directory for {destination!r}: {exc}") from exc
+            if not parent_resolved.is_relative_to(self.root):
+                raise ToolError(f"Access denied: parent of {destination!r} resolves outside WORKSPACE_ROOT.")
+            self.policy.ensure_inside(parent_resolved)
+        elif not parent.is_dir():
+            raise ToolError(f"Parent path is not a directory for {destination!r}.")
+
+        rel_src = self._rel(src)
+        rel_dest = self._rel(dest)
+        try:
+            os.replace(src, dest)
+        except OSError as exc:
+            raise ToolError(f"Could not move {rel_src!r} to {rel_dest!r}: {exc}") from exc
+        return f"Moved {rel_src} -> {rel_dest}."
+
+    def delete_file(self, path: str) -> str:
+        self._require_writable_mode()
+        resolved = self._resolve(path, allow_root=False)
+        if not resolved.exists():
+            raise ToolError(f"File not found: {path!r}")
+        if resolved.is_dir():
+            raise ToolError(f"Path is a directory; delete_file only removes files: {path!r}")
+        if not resolved.is_file():
+            raise ToolError(f"Path is not a regular file: {path!r}")
+        rel = self._rel(resolved)
+        try:
+            resolved.unlink()
+        except OSError as exc:
+            raise ToolError(f"Could not delete {rel!r}: {exc}") from exc
+        return f"Deleted {rel}."
 
     # -- write_file ---------------------------------------------------------
     def write_file(self, path: str, content: str, create_dirs: bool = False) -> str:

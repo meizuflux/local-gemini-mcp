@@ -11,7 +11,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -21,6 +21,7 @@ from .audit import AuditLogger
 from .auth import AccessJWTMiddleware, AccessJWTVerifier
 from .commands import CommandResult, tool_error
 from .config import Settings
+from .security import truncate_output
 from .workspace import WorkspaceTools
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 BIND_HOST = "127.0.0.1"
 MCP_PATH = "/mcp"
 HEALTH_PATH = "/healthz"
+MAX_BATCH_CALLS = 25
 
 
 def build_allowed_hosts(settings: Settings) -> list[str]:
@@ -40,6 +42,24 @@ def build_allowed_hosts(settings: Settings) -> list[str]:
         "localhost",
         f"localhost:{settings.local_port}",
     ]
+
+
+class EditOperation(BaseModel):
+    """One exact-text replacement inside multi_edit."""
+
+    path: str = Field(description="File to edit, relative to WORKSPACE_ROOT.")
+    old_text: str = Field(description="Exact text to find; must occur exactly once when this edit is applied.")
+    new_text: str = Field(description="Replacement text for the single matched occurrence.")
+
+
+class BatchCall(BaseModel):
+    """One tool invocation inside a batch_run request."""
+
+    tool: str = Field(description="Tool name to invoke (e.g. read_file, search_code, run_command).")
+    args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arguments object passed to that tool; omit or use {} when the tool has no arguments.",
+    )
 
 
 def build_mcp_server(
@@ -63,7 +83,12 @@ def build_mcp_server(
         "Paths are relative to WORKSPACE_ROOT (absolute paths inside it are also accepted); "
         "traversal outside the workspace and sensitive files are blocked. "
         f"{mode_note} run_command runs a shell in WORKSPACE_ROOT with a timeout and safety guard; "
-        "prefer dedicated tools for file reads and edits. Tool outputs are truncated to keep context bounded."
+        "prefer dedicated tools for file reads and edits. "
+        "Use find_files for glob-based file discovery and multi_edit for several exact replacements "
+        "across one or more files in a single atomic call. "
+        "Use batch_run to execute several tool calls in one request when you need multiple "
+        "reads, searches, edits, or commands; calls run sequentially and per-call errors are reported. "
+        "Tool outputs are truncated to keep context bounded."
     )
     mcp = MCPServer(
         name="local-gemini-mcp",
@@ -226,6 +251,40 @@ def build_mcp_server(
         )
 
     @mcp.tool(
+        name="find_files",
+        title="Find files by glob pattern",
+        annotations=_annotations(read_only=True, destructive=False),
+    )
+    async def find_files(
+        pattern: Annotated[
+            str,
+            Field(description="Glob pattern such as '*.py', '**/*.test.ts', or 'src/**/*.md'."),
+        ],
+        path: Annotated[
+            str,
+            Field(description="Directory to search under, relative to WORKSPACE_ROOT."),
+        ] = ".",
+        include_hidden: Annotated[
+            bool,
+            Field(description="Include dotfiles/dot-directories. .git internals and denied secrets stay hidden."),
+        ] = False,
+        max_results: Annotated[
+            int,
+            Field(description="Maximum matching files to return (capped at 200)."),
+        ] = 50,
+    ) -> str:
+        """Find files whose workspace-relative path or name matches a glob, respecting .gitignore and deny patterns."""
+        return await _invoke(
+            "find_files",
+            {"pattern": pattern, "path": path, "include_hidden": include_hidden, "max_results": max_results},
+            workspace.find_files,
+            pattern=pattern,
+            path=path,
+            include_hidden=include_hidden,
+            max_results=max_results,
+        )
+
+    @mcp.tool(
         name="git_status_and_diff",
         title="Git status and diff",
         annotations=_annotations(read_only=True, destructive=False),
@@ -270,6 +329,83 @@ def build_mcp_server(
                 path=path,
                 old_text=old_text,
                 new_text=new_text,
+            )
+
+        @mcp.tool(
+            name="multi_edit",
+            title="Apply multiple exact edits atomically",
+            annotations=_annotations(read_only=False, destructive=True),
+        )
+        async def multi_edit(
+            edits: Annotated[
+                list[EditOperation],
+                Field(
+                    description=(
+                        "Ordered list of {path, old_text, new_text} edits (1-100). All edits are "
+                        "validated before any file is written; if one fails, no files change."
+                    )
+                ),
+            ],
+        ) -> str:
+            """Apply several exact single-occurrence replacements across one or more files atomically."""
+            edit_list = [
+                edit.model_dump() if isinstance(edit, EditOperation) else dict(edit)
+                for edit in edits
+            ]
+            return await _invoke(
+                "multi_edit",
+                {"edits": edit_list},
+                workspace.multi_edit,
+                edits=edit_list,
+            )
+
+        @mcp.tool(
+            name="move_file",
+            title="Move or rename a file",
+            annotations=_annotations(read_only=False, destructive=True),
+        )
+        async def move_file(
+            path: Annotated[str, Field(description="Existing file to move, relative to WORKSPACE_ROOT.")],
+            destination: Annotated[str, Field(description="New file path, relative to WORKSPACE_ROOT.")],
+            overwrite: Annotated[
+                bool,
+                Field(description="Replace an existing destination file when true."),
+            ] = False,
+            create_dirs: Annotated[
+                bool,
+                Field(description="Create missing destination parent directories when true."),
+            ] = False,
+        ) -> str:
+            """Move or rename a regular file inside WORKSPACE_ROOT, refusing to overwrite unless overwrite=true."""
+            return await _invoke(
+                "move_file",
+                {
+                    "path": path,
+                    "destination": destination,
+                    "overwrite": overwrite,
+                    "create_dirs": create_dirs,
+                },
+                workspace.move_file,
+                path=path,
+                destination=destination,
+                overwrite=overwrite,
+                create_dirs=create_dirs,
+            )
+
+        @mcp.tool(
+            name="delete_file",
+            title="Delete a file",
+            annotations=_annotations(read_only=False, destructive=True),
+        )
+        async def delete_file(
+            path: Annotated[str, Field(description="Regular file to delete, relative to WORKSPACE_ROOT.")],
+        ) -> str:
+            """Delete a regular file inside WORKSPACE_ROOT. Directories are refused; use run_command for those."""
+            return await _invoke(
+                "delete_file",
+                {"path": path},
+                workspace.delete_file,
+                path=path,
             )
 
         @mcp.tool(
@@ -329,6 +465,95 @@ def build_mcp_server(
             cwd=cwd,
             timeout_sec=timeout_sec,
         )
+
+    tool_handlers: dict[str, Callable[..., Any]] = {
+        "list_files": list_files,
+        "read_file": read_file,
+        "search_code": search_code,
+        "find_files": find_files,
+        "git_status_and_diff": git_status_and_diff,
+        "run_command": run_command,
+    }
+    if not settings.read_only:
+        tool_handlers["edit_file"] = edit_file
+        tool_handlers["multi_edit"] = multi_edit
+        tool_handlers["move_file"] = move_file
+        tool_handlers["delete_file"] = delete_file
+        tool_handlers["write_file"] = write_file
+
+    # -- batch execution ----------------------------------------------------
+    @mcp.tool(
+        name="batch_run",
+        title="Run multiple tool calls in one request",
+        annotations=_annotations(
+            read_only=False,
+            destructive=True,
+            idempotent=False,
+            open_world=True,
+        ),
+    )
+    async def batch_run(
+        calls: Annotated[
+            list[BatchCall],
+            Field(
+                description=(
+                    "Ordered tool calls to execute sequentially in one MCP request "
+                    f"(1-{MAX_BATCH_CALLS} items). Each item is {{tool, args}}."
+                )
+            ),
+        ],
+    ) -> str:
+        """Run several workspace tool calls in one request. Calls execute in order; errors are reported per item."""
+        if not calls:
+            raise ToolError("calls must contain at least one tool call.")
+        if len(calls) > MAX_BATCH_CALLS:
+            raise ToolError(
+                f"Too many calls in one batch ({len(calls)}; max {MAX_BATCH_CALLS}). "
+                "Split the work into smaller batches."
+            )
+
+        sections: list[str] = []
+        ok_count = 0
+        error_count = 0
+        for index, call in enumerate(calls, 1):
+            name = call.tool.strip()
+            args = dict(call.args)
+            handler = tool_handlers.get(name)
+
+            def _batch_error(message: str) -> None:
+                nonlocal error_count
+                error_count += 1
+                audit_logger.record(
+                    tool=name or "batch_run",
+                    args=args,
+                    exit_code=1,
+                    duration_ms=0.0,
+                    status="error",
+                    error=message,
+                )
+                sections.append(f"## [{index}] {name or '(empty)'} — error\n{message}")
+
+            if name == "batch_run":
+                _batch_error("batch_run cannot be nested.")
+                continue
+            if handler is None:
+                _batch_error(f"Unknown or unavailable tool {name!r}.")
+                continue
+            try:
+                result = await handler(**args)
+            except ToolError as exc:
+                # _invoke already audit logged this sub-call.
+                error_count += 1
+                sections.append(f"## [{index}] {name} — error\n{exc}")
+                continue
+            except TypeError as exc:
+                _batch_error(f"Invalid arguments for {name}: {exc}")
+                continue
+            ok_count += 1
+            sections.append(f"## [{index}] {name} — ok\n{result}")
+
+        header = f"batch: {len(calls)} call(s) ({ok_count} ok, {error_count} error)"
+        return truncate_output("\n\n".join([header, *sections]), workspace.max_output_chars)
 
     # Unauthenticated local readiness endpoint (still behind Cloudflare Access at the edge).
     @mcp.custom_route(HEALTH_PATH, methods=["GET"])

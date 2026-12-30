@@ -143,10 +143,15 @@ async def test_e2e_streamable_http_post_mcp_with_domain_host_no_421(
                 "list_files",
                 "read_file",
                 "search_code",
+                "find_files",
                 "git_status_and_diff",
                 "edit_file",
+                "multi_edit",
+                "move_file",
+                "delete_file",
                 "write_file",
                 "run_command",
+                "batch_run",
             }
             read_tool = next(tool for tool in tools if tool["name"] == "read_file")
             assert read_tool["inputSchema"]["required"] == ["path"]
@@ -301,7 +306,15 @@ async def test_read_only_app_hides_and_rejects_mutating_tools_over_http(
             )
             assert listed.status_code == 200
             names = [tool["name"] for tool in _sse_messages(listed)[0]["result"]["tools"]]
-            assert names == ["list_files", "read_file", "search_code", "git_status_and_diff", "run_command"]
+            assert names == [
+                "list_files",
+                "read_file",
+                "search_code",
+                "find_files",
+                "git_status_and_diff",
+                "run_command",
+                "batch_run",
+            ]
 
             blocked = await client.post(
                 "/mcp",

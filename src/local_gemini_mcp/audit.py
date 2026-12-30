@@ -58,7 +58,10 @@ def sanitize_args(args: Mapping[str, Any]) -> dict[str, Any]:
         elif isinstance(value, Mapping):
             safe[key_text] = sanitize_args(value)
         elif isinstance(value, (list, tuple)):
-            safe[key_text] = [sanitize_text(item) for item in value]
+            safe[key_text] = [
+                sanitize_args(item) if isinstance(item, Mapping) else sanitize_text(item)
+                for item in value
+            ]
         else:
             safe[key_text] = sanitize_text(value)
     return safe
