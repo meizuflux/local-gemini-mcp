@@ -198,9 +198,12 @@ Never expose this mode through a tunnel or reverse proxy.
 ## Development
 
 ```bash
-uv sync
-uv run pytest
+just          # list recipes
+just sync     # install/sync dependencies
+just test     # run the test suite
 ```
+
+The `justfile` also wraps `dev`, `dev-local`, `bootstrap`, and `setup-cloudflare`; plain `uv sync` / `uv run pytest` still work.
 
 Project layout:
 
